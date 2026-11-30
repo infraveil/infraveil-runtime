@@ -1358,6 +1358,8 @@ def heartbeat():
         "event_delivery_observation_version": 1,
         **_event_delivery_summary(),
         "runtime_observed_at": time.time(),
+        "gateway_protection_version": 1,
+        "gateway_policy_groups": list((_sec_policy or {}).get("gateway_policy_groups") or []),
         "waf_revision": str(((_sec_policy or {}).get("compiled_waf") or {}).get("revision") or ""),
         "waf_mode": str(((_sec_policy or {}).get("compiled_waf") or {}).get("mode") or "off"),
     }
@@ -1369,6 +1371,9 @@ def heartbeat():
         "runtime": runtime,
         "audit_chain": {"head": _audit_chain_head, "seq": _audit_chain_seq},
     }
+    gateway_report = _gateway_spool.prepare(_gateway_minutes.snapshot(_gateway_thread if runtime["gateway_alive"] else None))
+    if gateway_report["minutes"]:
+        heartbeat_payload["gateway_observations"] = gateway_report
     if sent_cache_ack:
         if not _persist_cache_purge_state():
             raise RuntimeError("Could not persist pending cache purge acknowledgement")
@@ -1381,6 +1386,8 @@ def heartbeat():
     data = r.json()
     if not isinstance(data, dict):
         raise RuntimeError("Heartbeat response is not a JSON object")
+    _gateway_minutes.acknowledge(gateway_report, data.get("gateway_observations_ack"))
+    _gateway_spool.acknowledge(gateway_report, data.get("gateway_observations_ack"))
     if sent_cache_ack and _pending_cache_purge_ack == sent_cache_ack:
         _pending_cache_purge_ack = {}
         _persist_cache_purge_state()
@@ -1554,6 +1561,7 @@ SECURITY_STATE_MAX_IDENTITIES = 50000
 SECURITY_STATE_MAX_PIPELINE_KEYS = 100000
 _sec_ip_hits = OrderedDict()
 _sec_rate_buckets = OrderedDict()
+_sec_waf_buckets = OrderedDict()
 _sec_auto_blocked = OrderedDict()
 _sec_honeypot_blocked = OrderedDict()
 _sec_sync_inflight = False
@@ -1574,19 +1582,17 @@ def _bounded_security_state_put(store, key, value, limit):
 
 def _sweep_security_state():
     global _sec_last_sweep
-    now = time.time()
+    now = time.monotonic()
     if now - _sec_last_sweep < 300:
         return
     with _sec_lock:
         _sec_last_sweep = now
-        stale = now - 600
-        for store in (_sec_ip_hits, _sec_rate_windows):
-            for key in [k for k, v in store.items() if not v or float(v[-1]) < stale]:
+        for store in (_sec_ip_hits, _sec_rate_windows, _sec_rate_buckets, _sec_waf_buckets):
+            for key in [k for k, v in store.items() if v[-1] <= now]:
                 store.pop(key, None)
-        for key in [k for k, v in _sec_rate_buckets.items() if not v or v[1] < stale]:
-            _sec_rate_buckets.pop(key, None)
+        wall_now = time.time()
         for store in (_sec_auto_blocked, _sec_honeypot_blocked):
-            for key in [k for k, until in store.items() if until <= now]:
+            for key in [k for k, until in store.items() if until <= wall_now]:
                 store.pop(key, None)
 
 def _sync_security_policy(force=False):
@@ -1615,7 +1621,7 @@ def _sync_security_policy(force=False):
                     whitelisted = set(next_policy.get("whitelisted_ips", []) or [])
                     limiter_changed = any(
                         next_policy.get(key) != _sec_policy.get(key)
-                        for key in ("rate_limit_enabled", "rate_limit_rpm", "rate_limit_burst")
+                        for key in ("rate_limit_enabled", "rate_limit_rpm", "rate_limit_burst", "rate_limit_burst_multiplier", "rate_limit_enforcement_mode", "auto_block_window_seconds")
                     )
                     if limiter_changed:
                         _sec_rate_buckets.clear()
@@ -1837,9 +1843,198 @@ def _sec_report_event(event_type, ip, message, path="", pattern="", extra=None):
     except Exception as exc:
         _write_boot_log(f"[SECURITY_EVENT_DROP] {exc}")
 
+from functools import lru_cache
+
+@lru_cache(maxsize=2048)
+def _gateway_source_bit(value):
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return 0
+    slot = int.from_bytes(hashlib.blake2s(address.packed, digest_size=2).digest(), "big") % 63
+    return 1 << slot
+
+
+class GatewayMinuteReports:
+    """Bounded, process-local observations. Closed minutes are immutable after sending."""
+    fields = ("requests", "signals", "scored", "waf", "rate", "decoy", "blocked",
+              "limited", "failed", "points", "sources", "signal_sources", "impact_sources", "full")
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.run = os.urandom(12).hex()
+        self.rows = {}
+        self.sampled_at = None
+        self.listener = None
+        self.sealed_before = 0
+
+    def row(self, minute):
+        if minute not in self.rows:
+            self.rows[minute] = dict.fromkeys(self.fields, 0)
+            self.rows[minute]["rules"] = {}
+        return self.rows[minute]
+
+    def observe(self, ip, telemetry):
+        outcome = telemetry.get("decision") or "allow"
+        reason = str(telemetry.get("decision_reason") or "")
+        waf = telemetry.get("waf") if isinstance(telemetry.get("waf"), dict) else {}
+        rate = telemetry.get("rate_limit") if isinstance(telemetry.get("rate_limit"), dict) else {}
+        score = min(1000, max(0, int(telemetry.get("risk_score") or 0)))
+        matched = bool(telemetry.get("matched_rule_ids")) and (bool(waf.get("score")) or waf.get("action") in ("block","rate_limit") or waf.get("simulated_action") in ("block","rate_limit"))
+        limited = outcome in ("ratelimit", "rate_limit")
+        rate_hit = limited or rate.get("reason") == "rate_limit" or waf.get("simulated_action") == "rate_limit"
+        decoy = reason.startswith("honeypot") or outcome in ("honeypot", "deceive")
+        flagged = bool(score or matched or rate_hit or decoy or outcome == "block")
+        source = _gateway_source_bit(str(ip or "")[:64])
+        with self.lock:
+            minute = int(self.clock() // 60) * 60
+            if minute < self.sealed_before:
+                return
+            if minute not in self.rows and len(self.rows) >= 91:
+                del self.rows[min(self.rows)]
+            row = self.row(minute)
+            row["requests"] += 1
+            row["signals"] += flagged
+            row["scored"] += score > 0
+            row["waf"] += matched
+            row["rate"] += rate_hit
+            row["decoy"] += decoy
+            row["blocked"] += outcome == "block"
+            row["limited"] += limited
+            row["failed"] += outcome == "allow" and 500 <= int(telemetry.get("status") or 0) <= 599
+            row["points"] += score
+            row["sources"] |= source
+            if limited or (outcome == "allow" and 500 <= int(telemetry.get("status") or 0) <= 599):
+                row["impact_sources"] |= source
+            if flagged:
+                row["signal_sources"] |= source
+                hits = row["rules"]
+                rule_ids=waf.get("signal_rule_ids", [])
+                for rule in rule_ids[:12] if isinstance(rule_ids,list) else ():
+                    if isinstance(rule,str) and (rule in hits or len(hits)<12):
+                        hits[rule]=hits.get(rule,0)+1
+
+    def snapshot(self, listener):
+        with self.lock:
+            now = self.clock()
+            minute = int(now // 60) * 60
+            oldest = minute - 90 * 60
+            self.rows = {k:v for k,v in self.rows.items() if k >= oldest}
+            if self.sampled_at is not None and listener is not None and listener is self.listener:
+                # Only a listener seen on both sides of a full minute establishes quiet coverage.
+                start = max(oldest, int(math.ceil(self.sampled_at / 60)) * 60)
+                if self.sealed_before > start:
+                    start = self.sealed_before
+                for stamp in range(start, minute, 60):
+                    self.row(stamp)["full"] = 1
+            # Preserve the start of the open minute across successive heartbeats.
+            if listener is not self.listener or self.sampled_at is None or now < self.sampled_at:
+                self.sampled_at = now
+            else:
+                self.sampled_at = max(self.sampled_at, minute)
+            self.listener = listener
+            self.sealed_before = max(minute, self.sealed_before)
+            closed = sorted((k for k in self.rows if k < minute), reverse=True)[:12]
+            return {"version":1, "run":self.run, "host":LAUNCHER_HOST_ID,
+                    "minutes":[dict(self.rows[k], minute=k, rules=dict(self.rows[k]["rules"])) for k in closed]}
+
+    def acknowledge(self, report, acknowledgement):
+        if not isinstance(acknowledgement, dict) or acknowledgement.get("run") != self.run or report.get("run") != self.run:
+            return
+        confirmed = acknowledgement.get("minutes")
+        if not isinstance(confirmed, list):
+            return
+        with self.lock:
+            for row in report["minutes"]:
+                if row["minute"] in confirmed:
+                    self.rows.pop(row["minute"], None)
+
+
+class GatewayMinuteSpool:
+    """Only closed counters touch disk. An acknowledged run/minute is safe to replay."""
+    def __init__(self, directory, clock, write_json):
+        self.directory=directory
+        self.clock=clock
+        self.write_json=write_json
+        self.pending={}
+        self.loaded=False
+
+    def path(self, run, minute):
+        return os.path.join(self.directory,run+"-"+str(minute)+".json")
+
+    def forget(self, key):
+        try:
+            os.unlink(self.path(*key))
+        except FileNotFoundError:
+            pass
+        self.pending.pop(key,None)
+
+    def prepare(self, current):
+        try:
+            os.makedirs(self.directory,mode=0o700,exist_ok=True)
+            if os.path.islink(self.directory):
+                return current
+            earliest=int(self.clock()//60)*60-90*60
+            if not self.loaded:
+                with os.scandir(self.directory) as files:
+                    for f in files:
+                        m=re.fullmatch(r"([0-9a-f]{24})-([0-9]{1,12})\.json",f.name)
+                        if not m or not f.is_file(follow_symlinks=False):
+                            continue
+                        key=(m[1],int(m[2]))
+                        if key[1]<earliest or f.stat(follow_symlinks=False).st_size>8192:
+                            self.forget(key);continue
+                        try:
+                            with open(f.path,encoding="utf8") as source:record=json.load(source)
+                            if not isinstance(record,dict) or not isinstance(record.get("row"),dict) or record["row"].get("minute")!=key[1]:
+                                raise ValueError()
+                        except (ValueError,UnicodeError):
+                            self.forget(key);continue
+                        self.pending[key]=record
+                self.loaded=True
+            for row in current["minutes"]:
+                key=(current["run"],row["minute"])
+                if key not in self.pending:
+                    record={"host":current["host"],"row":row}
+                    self.write_json(self.path(*key),record)
+                    self.pending[key]=record
+            for index,key in enumerate(sorted(self.pending,key=lambda k:-k[1])):
+                if key[1]<earliest or index>=256:
+                    self.forget(key)
+            if current["minutes"] or not self.pending:
+                return current
+            usable=[k for k in self.pending if k[1]<earliest+90*60]
+            if not usable:return current
+            key=max(usable,key=lambda k:k[1])
+            host=self.pending[key]["host"]
+            rows=[rec["row"] for (run,_),rec in self.pending.items() if run==key[0] and rec["host"]==host and rec["row"]["minute"]<earliest+90*60]
+            rows.sort(key=lambda row:-row["minute"])
+            return {"version":1,"run":key[0],"host":host,"minutes":rows[:12]}
+        except (OSError,ValueError,TypeError):
+            return current
+
+    def acknowledge(self, report, acknowledgement):
+        if not isinstance(acknowledgement,dict) or acknowledgement.get("run")!=report["run"]:
+            return
+        confirmed=acknowledgement.get("minutes")
+        if not isinstance(confirmed,list):return
+        for row in report["minutes"]:
+            key=(report["run"],row["minute"])
+            if key in self.pending and row["minute"] in confirmed:
+                try:self.forget(key)
+                except OSError:pass
+
+
+_gateway_minutes = GatewayMinuteReports(time.time)
+_gateway_spool = GatewayMinuteSpool(
+    os.path.join(_agent_root(),"gateway_minutes_"+hashlib.sha256((str(CLIENT_ID)+"\0"+str(AGENT_ID)).encode()).hexdigest()[:24]),
+    time.time,_atomic_write_json)
+
 def _report_network_event(ip, method, path, environ, body_preview="", telemetry=None,
                           body_size=None, body_hash="", body_inspection="", content_type=""):
     try:
+        _gateway_minutes.observe(ip, telemetry or {})
         headers = {}
         for k, v in environ.items():
             if k.startswith("HTTP_") and k not in ("HTTP_HOST", "HTTP_CONNECTION", "HTTP_COOKIE", "HTTP_AUTHORIZATION"):
@@ -1954,33 +2149,99 @@ def _module_matches(module, ctx):
     return True, schema
 
 
-def _outbound_url_blocked(url):
-    try:
-        import ipaddress
-        p = urllib.parse.urlparse(str(url or ""))
-        if p.scheme != "https":
-            return True
-        host = (p.hostname or "").strip("[]")
-        if not host:
-            return True
-        try:
-            infos = socket.getaddrinfo(host, None)
-        except Exception:
-            return True
-        for info in infos:
-            ip = ipaddress.ip_address(str(info[4][0]).split("%")[0])
-            if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
-                    or ip.is_multicast or ip.is_unspecified):
-                return True
-            mapped = getattr(ip, "ipv4_mapped", None)
-            if mapped is not None and (mapped.is_private or mapped.is_loopback
-                                       or mapped.is_link_local or mapped.is_reserved):
-                return True
-        return False
-    except Exception:
-        return True
-
 class _DiscardingAnalysisToolSession(requests.Session):
+    """Send one authorized tool request directly. An effective proxy prevents origin pinning."""
+
+    from typing import NamedTuple
+
+    class Target(NamedTuple):
+        url: str
+        host: str
+        port: int
+        authority: str
+        ip: str
+
+    class PinnedAdapter(requests.adapters.HTTPAdapter):
+        target = None
+        pool = None
+
+        def send(self, request, **kwargs):
+            if not callable(getattr(super(), "get_connection_with_tls_context", None)):
+                raise ValueError("Installed Requests version cannot pin tool connections")
+            return super().send(request, **kwargs)
+
+        def get_connection(self, *args, **kwargs):
+            raise ValueError("Legacy Requests connection lookup cannot pin tool connections")
+
+        _get_connection = get_connection  # Requests 2.32.0 and 2.32.1 used the private hook.
+
+        def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
+            import urllib3
+
+            target = self.target
+            if (target is None or self.pool is not None or not verify or request.url != target.url
+                    or request.headers.get("Host") != target.authority):
+                raise ValueError("Tool request has no approved TLS destination")
+            if requests.utils.select_proxy(request.url, proxies or {}):
+                raise ValueError("Configured proxy prevents a pinned tool connection")
+            _, tls = self.build_connection_pool_key_attributes(request, verify, cert)
+            tls.update(cert_reqs="CERT_REQUIRED", server_hostname=target.host, assert_hostname=target.host)
+            self.pool = urllib3.HTTPSConnectionPool(target.ip, target.port, maxsize=1, block=True, **tls)
+            return self.pool
+
+        def close(self):
+            try:
+                if self.pool is not None:
+                    self.pool.close()
+            finally:
+                self.pool = None
+                super().close()
+
+    def __init__(self):
+        super().__init__()
+        for adapter in self.adapters.values():
+            adapter.close()
+        self.adapters.clear()
+        self.pinned_adapter = self.PinnedAdapter(max_retries=0)
+        self.mount("https://", self.pinned_adapter)
+
+    @classmethod
+    def resolve_target(cls, url):
+        import ipaddress
+        from socket import AF_INET, AF_INET6, AF_UNSPEC, SOCK_STREAM
+
+        try:
+            original = urllib.parse.urlsplit(url)
+            if (original.scheme != "https" or original.port == 0 or original.username is not None
+                    or original.password is not None):
+                return None
+            prepared = requests.PreparedRequest()
+            prepared.prepare_url(url, None)
+            parsed = urllib.parse.urlsplit(prepared.url)
+            host = parsed.hostname
+            if (parsed.scheme != "https" or not host or not host.rstrip(".") or "%" in host
+                    or parsed.username is not None or parsed.password is not None):
+                return None
+            port = parsed.port or 443
+            selected = None
+            for family, _, _, _, address in socket.getaddrinfo(host, port, AF_UNSPEC, SOCK_STREAM):
+                if family not in (AF_INET, AF_INET6) or len(address) != (2 if family == AF_INET else 4) or "%" in address[0]:
+                    return None
+                ip = ipaddress.ip_address(address[0])
+                if (family == AF_INET) != (ip.version == 4) or (family == AF_INET6 and address[3] != 0):
+                    return None
+                ip = getattr(ip, "ipv4_mapped", None) or ip
+                if (not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                        or ip.is_multicast or ip.is_unspecified or getattr(ip, "is_site_local", False)):
+                    return None
+                if selected is None:
+                    selected = str(ip)
+            if selected is not None:
+                return cls.Target(prepared.url, host.rstrip("."), port, parsed.netloc, selected)
+        except Exception:
+            return None
+        return None
+
     def resolve_redirects(self, *args, **kwargs):
         # Even allow_redirects=False normally prepares Response.next and reads
         # the redirect body. Tool responses are discarded, never followed.
@@ -1988,6 +2249,8 @@ class _DiscardingAnalysisToolSession(requests.Session):
 
 
 def _invoke_analysis_tool(ctx, tool_name, phase):
+    from contextlib import ExitStack
+
     policy = ctx.get("_policy_snapshot") if isinstance(ctx.get("_policy_snapshot"), dict) else {}
     learning = policy.get("learning_engine", {}) or {}
     tools = learning.get("custom_tools") or []
@@ -2001,9 +2264,6 @@ def _invoke_analysis_tool(ctx, tool_name, phase):
     endpoint = str(input_contract.get("endpoint") or "").strip()
     if not endpoint:
         _ctx_log(ctx, "INFO", f"Tool contract recorded without endpoint: {tool_name}", stage="call_tool")
-        return
-    if _outbound_url_blocked(endpoint):
-        _ctx_log(ctx, "WARN", f"Tool endpoint refused (must be HTTPS to a public address; internal/loopback/metadata blocked): {tool_name}", stage="call_tool")
         return
     method = str(input_contract.get("method") or "POST").upper()
     if method not in {"GET", "POST"}:
@@ -2027,27 +2287,37 @@ def _invoke_analysis_tool(ctx, tool_name, phase):
     if not _ANALYSIS_TOOL_SEMAPHORE.acquire(blocking=False):
         _ctx_log(ctx, "WARN", f"Tool invocation dropped at concurrency limit: {tool_name}", stage="call_tool")
         return
+    with ExitStack() as preparing:
+        preparing.callback(_ANALYSIS_TOOL_SEMAPHORE.release)
+        session = preparing.enter_context(_DiscardingAnalysisToolSession())
+        if session.resolve_target(endpoint) is None:
+            _ctx_log(ctx, "WARN", f"Tool endpoint refused (must be HTTPS to a public address; internal/loopback/metadata blocked): {tool_name}", stage="call_tool")
+            return
+        worker_cleanup = preparing.pop_all()
+
     def _send():
         try:
-            if _outbound_url_blocked(endpoint):
-                _sec_report_event("policy", ctx.get("ip", ""), f"Tool endpoint changed or became unsafe: {tool_name}",
-                                  path=ctx.get("path", "/"), pattern="tool-contract",
-                                  extra={"method": ctx.get("method", "GET"), "tool": tool_name})
-                return
-            with _DiscardingAnalysisToolSession() as session:
-                with session.request(method, endpoint, json=payload, headers=headers, timeout=timeout,
+            with worker_cleanup:
+                target = session.resolve_target(endpoint)
+                if target is None:
+                    _sec_report_event("policy", ctx.get("ip", ""), f"Tool endpoint changed or became unsafe: {tool_name}",
+                                      path=ctx.get("path", "/"), pattern="tool-contract",
+                                      extra={"method": ctx.get("method", "GET"), "tool": tool_name})
+                    return
+                session.pinned_adapter.target = target
+                request_headers = requests.structures.CaseInsensitiveDict(headers)
+                request_headers["Host"] = target.authority
+                with session.request(method, target.url, json=payload, headers=request_headers, timeout=timeout,
                                      allow_redirects=False, stream=True):
                     pass
         except Exception as e:
             _sec_report_event("policy", ctx.get("ip", ""), f"Tool invocation failed: {tool_name}: {e}",
                               path=ctx.get("path", "/"), pattern="tool-contract",
                               extra={"method": ctx.get("method", "GET"), "tool": tool_name})
-        finally:
-            _ANALYSIS_TOOL_SEMAPHORE.release()
     try:
         threading.Thread(target=_send, daemon=True).start()
-    except Exception:
-        _ANALYSIS_TOOL_SEMAPHORE.release()
+    except BaseException:
+        worker_cleanup.close()
         raise
     _ctx_log(ctx, "AUDIT", f"Tool invoked: {tool_name}", stage="call_tool")
 
@@ -2100,7 +2370,7 @@ def _geo_country_blocked(country, mode, countries):
 
 
 def _execute_pipeline(ctx, pipeline, phase):
-    for stage in pipeline or []:
+    for position,stage in enumerate(pipeline or []):
         if not isinstance(stage, dict) or not stage.get("enabled", True):
             continue
         stage_id = stage.get("stage") or stage.get("id") or "unknown"
@@ -2167,8 +2437,8 @@ def _execute_pipeline(ctx, pipeline, phase):
                     return
             elif stage_id == "rate_shape":
                 window = int(cfg.get("window_seconds", 60) or 60)
-                key = f"{ctx.get('ip','')}|{ctx.get('path','')}"
-                now = time.time()
+                key = ("pipeline",ctx.get("current_stack_id") or ctx.get("current_stack_name"), phase, position, window, ctx.get("ip"), ctx.get("path"))
+                now = time.monotonic()
                 with _sec_lock:
                     window_started, hit_count, _last_seen = _sec_rate_windows.get(key, (now, 0, now))
                     if now - window_started >= window:
@@ -2177,7 +2447,7 @@ def _execute_pipeline(ctx, pipeline, phase):
                     _bounded_security_state_put(
                         _sec_rate_windows,
                         key,
-                        (window_started, hit_count, now),
+                        (window_started, hit_count, now+max(1,window)),
                         SECURITY_STATE_MAX_PIPELINE_KEYS,
                     )
                 ctx.setdefault("telemetry", {})["burst_hits"] = hit_count
@@ -2248,7 +2518,20 @@ def _execute_pipeline(ctx, pipeline, phase):
                 pass
 
 
+_gateway_stack_cache = (None, ())
+
 def _get_pipeline_stacks(policy):
+    global _gateway_stack_cache
+    published, stacks = _gateway_stack_cache
+    if policy is published and published is not None:
+        return stacks
+    stacks = _prepare_pipeline_stacks(policy)
+    if policy is _sec_policy:
+        _gateway_stack_cache = (policy, stacks)
+    return stacks
+
+
+def _prepare_pipeline_stacks(policy):
     stacks = []
     raw = policy.get("pipeline_stacks") if isinstance(policy, dict) else None
     if isinstance(raw, list) and raw:
@@ -2271,7 +2554,8 @@ def _get_pipeline_stacks(policy):
                 "response_pipeline": stack.get("response_pipeline") if isinstance(stack.get("response_pipeline"), list) else [],
                 "custom_defense_modules": stack.get("custom_defense_modules") if isinstance(stack.get("custom_defense_modules"), list) else [],
             })
-    if not stacks:
+    else:
+        # Only flat policies predate stack targeting. An empty match set has no stages.
         stacks.append({
             "id": "primary-stack",
             "name": "Primary Stack",
@@ -2295,6 +2579,7 @@ def _run_stack(ctx, stack, phase):
     stack_dimensions = stack.get("telemetry_dimensions") if isinstance(stack.get("telemetry_dimensions"), list) and stack.get("telemetry_dimensions") else original_dimensions
     ctx["telemetry_dimensions"] = stack_dimensions
     ctx["current_stack_name"] = stack.get("name") or "Unnamed Stack"
+    ctx["current_stack_id"] = stack.get("id") or ""
     ctx["current_stack_modules"] = stack.get("custom_defense_modules") if isinstance(stack.get("custom_defense_modules"), list) else []
     log_start = len(ctx.get("pipeline_logs", []))
     try:
@@ -2360,6 +2645,17 @@ def _ip_matches_policy(ip, entries):
     return False
 
 
+def _take_rate_token(store, key, rate, capacity, now, maximum):
+    """Called under _sec_lock. Keep state until an idle bucket has actually refilled."""
+    available, updated, _expires = store.get(key, (float(capacity), now, now))
+    available = min(float(capacity), available + max(0.0, now-updated)*rate)
+    allowed = available >= 1
+    if allowed:
+        available -= 1
+    _bounded_security_state_put(store, key, (available,now,now+(capacity-available)/rate), maximum)
+    return 0 if allowed else max(1,math.ceil((1-available)/rate))
+
+
 def _rate_limit_decision(ip, path="/", policy=None):
     with _sec_lock:
         p = policy if isinstance(policy, dict) else _sec_policy
@@ -2371,7 +2667,7 @@ def _rate_limit_decision(ip, path="/", policy=None):
         exempt_paths = list(p.get("rate_limit_exempt_paths") or []) + list(p.get("rate_limit_whitelisted_paths") or [])
         if _ip_matches_policy(ip, p.get("rate_limit_bypass_ips") or []) or _path_matches_policy(path, exempt_paths):
             return {"allowed": True, "enforced": False, "retry_after": 0, "reason": "exempt"}
-        now = time.time()
+        now = time.monotonic()
         try:
             rpm = max(1.0, float(p.get("rate_limit_rpm", 120) or 120))
         except (TypeError, ValueError):
@@ -2382,45 +2678,35 @@ def _rate_limit_decision(ip, path="/", policy=None):
         except (TypeError, ValueError):
             burst = 30
 
-        tokens, updated_at = _sec_rate_buckets.get(ip, (float(burst), now))
-        tokens = min(float(burst), tokens + max(0.0, now - updated_at) * (rpm / 60.0))
-        allowed = tokens >= 1.0
-        if allowed:
-            tokens -= 1.0
-        _bounded_security_state_put(
-            _sec_rate_buckets,
-            ip,
-            (tokens, now),
-            SECURITY_STATE_MAX_IDENTITIES,
-        )
+        key = ip if enforcement == "enforce" else ("observe", ip)
+        retry_after = _take_rate_token(_sec_rate_buckets,key,rpm/60.0,burst,now,SECURITY_STATE_MAX_IDENTITIES)
 
         try:
             ab_window = max(1.0, float(p.get("auto_block_window_seconds", 60) or 60))
         except (TypeError, ValueError):
             ab_window = 60.0
-        window_started, hit_count, _last_seen = _sec_ip_hits.get(ip, (now, 0, now))
+        window_started, hit_count, _last_seen = _sec_ip_hits.get(key, (now, 0, now))
         if now - window_started >= ab_window:
             window_started, hit_count = now, 0
         hit_count += 1
         _bounded_security_state_put(
             _sec_ip_hits,
-            ip,
-            (window_started, hit_count, now),
+            key,
+            (window_started, hit_count, now+ab_window),
             SECURITY_STATE_MAX_IDENTITIES,
         )
-        if not allowed:
-            if p.get("auto_block_enabled"):
+        if retry_after:
+            if enforcement == "enforce" and p.get("auto_block_enabled"):
                 threshold = max(1, int(p.get("auto_block_threshold", 50) or 50))
                 if hit_count > threshold:
                     dur = max(1, int(p.get("auto_block_duration_minutes", 30) or 30))
                     _bounded_security_state_put(
                         _sec_auto_blocked,
                         ip,
-                        now + (dur * 60),
+                        time.time() + (dur * 60),
                         SECURITY_STATE_MAX_IDENTITIES,
                     )
-                    _sec_report_event("auto_block", ip, f"Auto-blocked: {hit_count} requests in {int(ab_window)}s", pattern="ddos")
-            retry_after = max(1, int(math.ceil((1.0 - tokens) / max(rpm / 60.0, 0.001))))
+                    _sec_report_event("auto_block", ip, f"Auto-blocked: {hit_count} requests in {int(ab_window)}s", pattern="rate_policy")
             return {"allowed": enforcement != "enforce", "enforced": enforcement == "enforce", "retry_after": retry_after, "reason": "rate_limit"}
         return {"allowed": True, "enforced": False, "retry_after": 0, "reason": "allow"}
 
@@ -4363,11 +4649,10 @@ def _aiohttp_request_country(request):
 
 def _gateway_security_snapshot():
     _sync_security_policy()
+    # The sync worker publishes a new validated dictionary under this lock.
+    # A request retains its own reference through evaluation and response reporting.
     with _sec_lock:
-        try:
-            return json.loads(json.dumps(_sec_policy, default=str))
-        except Exception:
-            return dict(_sec_policy)
+        return _sec_policy
 
 
 def _waf_transform(value, transformations, decode_rounds=2):
@@ -4482,23 +4767,76 @@ def _waf_target_value(rule, ctx):
     return ""
 
 
-def _waf_rule_match(rule, ctx, decode_rounds, transform_cache=None):
+_waf_plan_cache = (None, None)
+
+def _waf_plan(compiled):
+    global _waf_plan_cache
+    previous, plan = _waf_plan_cache
+    if previous is compiled and plan is not None:
+        return plan
+    plan = {"general":[], "exact":{}, "prefix":{}, "exclusions":{}, "body":False, "expected":{}}
+    rounds = int((compiled.get("inspection") or {}).get("decode_rounds",2) or 2)
+    for index, rule in enumerate(compiled.get("rules") or []):
+        if not isinstance(rule,dict) or rule.get("enabled",True) is False:
+            continue
+        target=rule.get("target")
+        transforms=tuple(rule.get("transformations") or [])
+        value=str(rule.get("value") or "")
+        expected=(value,transforms,rounds)
+        if expected not in plan["expected"]:
+            plan["expected"][expected]=_waf_transform(value,transforms,rounds)
+        plan["body"] |= target=="body"
+        if target=="path" and not transforms and rule.get("operator")=="equals":
+            plan["exact"].setdefault(value,[]).append((index,rule))
+        elif target=="path" and not transforms and rule.get("operator")=="prefix":
+            branch=plan["prefix"]
+            for char in value:
+                branch=branch.setdefault(char,{})
+            branch.setdefault(None,[]).append((index,rule))
+        else:
+            plan["general"].append((index,rule))
+    for exclusion in compiled.get("exclusions") or []:
+        if isinstance(exclusion,dict):
+            for key in set(exclusion.get("rule_ids") or []):
+                plan["exclusions"].setdefault(key,[]).append(exclusion)
+    if compiled is _sec_policy.get("compiled_waf"):
+        _waf_plan_cache=(compiled,plan)
+    return plan
+
+
+def _waf_candidates(plan,path):
+    matches=list(plan["exact"].get(path,()))
+    branch=plan["prefix"]
+    matches.extend(branch.get(None,()))
+    for char in path:
+        branch=branch.get(char)
+        if branch is None:
+            break
+        matches.extend(branch.get(None,()))
+    if not matches:
+        return plan["general"]
+    return sorted(matches+plan["general"],key=lambda item:item[0])
+
+
+def _waf_rule_match(rule, ctx, decode_rounds, transform_cache=None, prepared_expected=None):
     methods = {str(item).upper() for item in (rule.get("methods") or [])}
     if methods and ctx.get("method") not in methods:
         return False
     target = str(rule.get("target") or "")
     transformations = tuple(str(item) for item in (rule.get("transformations") or []))
     cache = transform_cache if isinstance(transform_cache, dict) else {}
-    raw_value = _waf_target_value(rule, ctx)
     input_cache_key = ("input", target, transformations, decode_rounds)
     if input_cache_key not in cache:
-        cache[input_cache_key] = _waf_transform(raw_value, transformations, decode_rounds)
+        cache[input_cache_key] = _waf_transform(_waf_target_value(rule,ctx), transformations, decode_rounds)
     value = cache[input_cache_key]
     expected_raw = str(rule.get("value", "") or "")
     expected_cache_key = ("expected", expected_raw, transformations, decode_rounds)
-    if expected_cache_key not in cache:
-        cache[expected_cache_key] = _waf_transform(expected_raw, transformations, decode_rounds)
-    expected = cache[expected_cache_key]
+    if prepared_expected is not None:
+        expected=prepared_expected[(expected_raw,transformations,decode_rounds)]
+    else:
+        if expected_cache_key not in cache:
+            cache[expected_cache_key] = _waf_transform(expected_raw, transformations, decode_rounds)
+        expected = cache[expected_cache_key]
     operator = str(rule.get("operator") or "")
     try:
         if operator == "exists":
@@ -4563,14 +4901,20 @@ def _waf_rate_rule_decision(rule, ctx, compiled, policy):
     identity = "global" if scope == "global" else ip
     if scope == "ip_path":
         identity += ":" + path
-    key = ("waf", str(compiled.get("revision") or ""), str(rule.get("id") or ""), identity)
-    now = time.time()
+    key = ("waf", str(compiled.get("revision") or ""), str(rule.get("id") or ""), enforcement, identity)
+    now = time.monotonic()
+    if config.get("algorithm") == "token_bucket":
+        capacity = max(1,min(limit,int(config.get("burst") or limit)))
+        with _sec_lock:
+            retry = _take_rate_token(_sec_waf_buckets,key,limit/window,capacity,now,SECURITY_STATE_MAX_PIPELINE_KEYS)
+        return {"allowed":not retry or enforcement != "enforce","enforced":bool(retry) and enforcement == "enforce",
+                "retry_after":retry,"reason":"waf_rule_rate_limit" if retry else "allow"}
     with _sec_lock:
         started, count, _last_seen = _sec_rate_windows.get(key, (now, 0, now))
         if now - started >= window:
             started, count = now, 0
         count += 1
-        _bounded_security_state_put(_sec_rate_windows, key, (started, count, now), SECURITY_STATE_MAX_PIPELINE_KEYS)
+        _bounded_security_state_put(_sec_rate_windows, key, (started, count, started+window), SECURITY_STATE_MAX_PIPELINE_KEYS)
     allowed = count <= limit
     retry_after = max(1, int(math.ceil(window - max(0.0, now - started)))) if not allowed else 0
     return {
@@ -4594,20 +4938,19 @@ def _evaluate_compiled_waf(ctx, compiled, policy=None):
         return result
     inspection = compiled.get("inspection") if isinstance(compiled.get("inspection"), dict) else {}
     decode_rounds = int(inspection.get("decode_rounds", 2) or 2)
-    exclusions = compiled.get("exclusions") or []
+    plan=_waf_plan(compiled)
     transform_cache = {}
-    for rule in compiled.get("rules") or []:
-        if not isinstance(rule, dict) or rule.get("enabled", True) is False:
-            continue
+    for _,rule in _waf_candidates(plan,path):
         # Source-management tool arguments contain legitimate SQL/JavaScript.
         # Only the async gateway's successful, current API authentication may
         # suppress body signatures; this is never inferred from request headers.
         if rule.get("target") == "body" and path == "/mcp" and ctx.get("_mcp_authenticated_body") is True:
             continue
         rule_id = str(rule.get("id") or "")
-        if any(_waf_exclusion_applies(exclusion, rule_id, path, method) for exclusion in exclusions if isinstance(exclusion, dict)):
+        exclusions=plan["exclusions"].get(rule_id,[]) + plan["exclusions"].get("*",[])
+        if any(_waf_exclusion_applies(exclusion, rule_id, path, method) for exclusion in exclusions):
             continue
-        if not _waf_rule_match(rule, ctx, decode_rounds, transform_cache):
+        if not _waf_rule_match(rule, ctx, decode_rounds, transform_cache,plan["expected"]):
             continue
         result["matched_rule_ids"].append(rule_id)
         result["matched_rules"].append({
@@ -4631,6 +4974,7 @@ def _evaluate_compiled_waf(ctx, compiled, policy=None):
         elif action == "rate_limit" and result["action"] == "allow":
             rate_result = _waf_rate_rule_decision(rule, ctx, compiled, policy)
             result["rate_limit"] = rate_result
+            result["matched_rules"][-1]["rate_signal"] = rate_result.get("reason") == "waf_rule_rate_limit"
             if rate_result.get("enforced"):
                 result["action"] = "rate_limit"
                 result["status"] = 429
@@ -4644,6 +4988,8 @@ def _evaluate_compiled_waf(ctx, compiled, policy=None):
         result["simulated_action"] = result["action"]
         result["action"] = "allow"
         result["status"] = 200
+    result["signal_rule_ids"] = [r["id"] for r in result["matched_rules"] if r["action"] == "block"
+                                or (r["action"] == "score" and r["score"] > 0) or r.get("rate_signal")][:12]
     return result
 
 
@@ -4780,7 +5126,7 @@ def _gateway_security_decision(method, path_query, ip, country, ua, headers, con
                 ctx["decision_reason"] = "honeypot"
                 _sec_report_event("honeypot", ip, f"Honeypot trap triggered: {method} {path}", path=path, pattern="honeypot", extra={"user_agent": ua[:200], "method": method, "headers": _redact_sensitive_headers(headers), "body_hash": body_hash, "body_inspection": body_inspection, "content_length": content_length, "threat_score": score, "country": country})
                 actions = p.get("honeypot_actions", []) or [p.get("honeypot_action", "log")]
-                if (p.get("honeypot_fake_response_enabled") or p.get("honeypot_fake_response_body")) and "deceive" not in actions:
+                if (p.get("honeypot_fake_response_enabled") is True or ("honeypot_fake_response_enabled" not in p and p.get("honeypot_fake_response_body"))) and "deceive" not in actions:
                     actions = list(actions) + ["deceive"]
                 if "block" in actions:
                     with _sec_lock:
@@ -4805,9 +5151,11 @@ def _gateway_security_decision(method, path_query, ip, country, ua, headers, con
                 return "block", 404, b"Not Found", "text/plain", ctx
 
     inspection = compiled_waf.get("inspection") if isinstance(compiled_waf.get("inspection"), dict) else {}
-    body_rules_enabled = any(
-        isinstance(rule, dict) and rule.get("enabled", True) is not False and rule.get("target") == "body"
-        for rule in (compiled_waf.get("rules") or [])
+    # Disabled policies retain their configured rules and enforcement mode.
+    body_rules_enabled = (
+        compiled_waf.get("enabled")
+        and compiled_waf.get("mode") != "off"
+        and _waf_plan(compiled_waf)["body"]
     )
     if body_rules_enabled and content_length > 0 and body_inspection != "fully_inspected" and not ctx["_mcp_authenticated_body"]:
         action = str(inspection.get("uninspected_body_action") or "block").lower()
@@ -4826,6 +5174,7 @@ def _gateway_security_decision(method, path_query, ip, country, ua, headers, con
         "revision": ctx["waf_revision"],
         "score": int(waf_result.get("score", 0) or 0),
         "matched_rule_ids": list(ctx["matched_rule_ids"]),
+        "signal_rule_ids": waf_result.get("signal_rule_ids", []),
         "action": waf_result.get("action") or "allow",
         "simulated_action": waf_result.get("simulated_action") or "",
         "body_inspection": body_inspection,

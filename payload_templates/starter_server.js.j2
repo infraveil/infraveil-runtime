@@ -188,7 +188,7 @@ async function handleRequest(req, res) {
       logEvent({ runtime: "node", event: "invalid_request_target", method: req.method, path: req.url, ip });
       return send(res, 400, { error: "invalid_request_target" });
     }
-    logEvent({ runtime: "node", method: req.method, path: url.pathname, ip, johnny_target: req.headers["x-infraveil-johnny-target"] || "" });
+    logEvent({ runtime: "node", method: req.method, path: url.pathname, ip });
     if ((url.pathname === "/" || url.pathname === "/health") && req.method === "GET") {
       return send(res, 200, {
         service: "starter-api",
@@ -206,8 +206,7 @@ async function handleRequest(req, res) {
         runtime: "node",
         service: "starter-api",
         gateway: "infraveil",
-        persistent_log: "data/events.jsonl",
-        johnny_target: req.headers["x-infraveil-johnny-target"] || url.searchParams.get("johnny_target") || null
+        persistent_log: "data/events.jsonl"
       });
     }
 
@@ -263,8 +262,7 @@ async function handleRequest(req, res) {
     if (url.pathname === "/api/headers" && req.method === "GET") {
       return send(res, 200, {
         headers: {
-          user_agent: req.headers["user-agent"] || "",
-          johnny_target: req.headers["x-infraveil-johnny-target"] || ""
+          user_agent: req.headers["user-agent"] || ""
         },
         served_by: "starter-api"
       });

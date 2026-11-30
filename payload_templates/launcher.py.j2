@@ -1693,24 +1693,52 @@ def _launcher_systemd_state():
     return properties
 
 
-def _check_launcher_unit_owner(unit_path, unit, legacy_unit):
+def _check_launcher_unit_owner(unit_path, unit, legacy_unit, *, installed=False):
     """Only our exact same-install unit may be retained or repaired.
 
     A different installation, drop-in, mask, or customized unit needs explicit
     operator review; enrollment is not authority to replace another service.
     """
-    if not os.path.lexists(unit_path):
-        return False
-    if os.path.islink(unit_path) or not os.path.isfile(unit_path):
+    import stat
+    if unit_path != "/etc/systemd/system/infraveil-launcher.service":
+        raise RuntimeError("Unexpected launcher unit path")
+    try:
+        info = os.lstat(unit_path)
+    except FileNotFoundError:
+        if installed:
+            raise RuntimeError("Installed launcher unit is missing")
+        return None
+    if not stat.S_ISREG(info.st_mode):
         raise RuntimeError("Existing launcher unit is linked or not a regular file")
-    info = os.stat(unit_path)
-    if info.st_uid != 0 or info.st_nlink != 1 or info.st_mode & 0o022:
+    mode = stat.S_IMODE(info.st_mode)
+    if info.st_uid != 0 or info.st_nlink != 1 or mode & 0o7022:
         raise RuntimeError("Existing launcher unit has unexpected ownership or permissions")
-    with open(unit_path, "r", encoding="utf-8") as stream:
-        existing = stream.read(65537)
-    if len(existing) > 65536 or existing not in (unit, legacy_unit):
+    if installed and (info.st_gid != 0 or mode != 0o644):
+        raise RuntimeError("Installed launcher unit must be root-owned with mode 0644")
+    expected = {hashlib.sha256(raw).hexdigest() for raw in (unit.encode("utf-8"), legacy_unit.encode("utf-8"))
+                if len(raw) == info.st_size and len(raw) <= 65536}
+    if not expected:
         raise RuntimeError("Existing launcher belongs to another installation or was customized")
-    return True
+    try:
+        with open(unit_path, "rb") as stream:
+            actual = hashlib.sha256(stream.read(65537)).hexdigest()
+    except PermissionError:
+        if mode != 0o600 or installed:
+            raise
+        # Prior Linux installers could leave this exact, root-only predecessor.
+        # Read only its checksum at the fixed destination after checking its size.
+        check = subprocess.run(["sudo", "-n", "/usr/bin/sha256sum", "--", unit_path],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        actual = next((value for value in expected if
+                      check.stdout == (value + "  " + unit_path + "\n").encode("ascii")), "")
+        if check.returncode or not actual:
+            raise RuntimeError("Protected launcher unit could not be verified; operator review required")
+    if actual not in expected:
+        raise RuntimeError("Existing launcher belongs to another installation or was customized")
+    after = os.lstat(unit_path)
+    if (info.st_dev, info.st_ino, info.st_ctime_ns) != (after.st_dev, after.st_ino, after.st_ctime_ns):
+        raise RuntimeError("Launcher service changed during verification")
+    return (info.st_dev, info.st_ino, info.st_ctime_ns, actual)
 
 
 def _register_boot_service(python_cmd, script_path):
@@ -1812,8 +1840,11 @@ def _register_boot_service(python_cmd, script_path):
             # predecessor immediately before invoking the normal sudo prompt.
             if _check_launcher_unit_owner(unit_path, unit, legacy_unit) != existing:
                 raise RuntimeError("Launcher service changed during registration")
-            subprocess.check_call(["sudo", "-n", "cp", tmp, unit_path], timeout=20)
-            _check_launcher_unit_owner(unit_path, unit, unit)
+            # Install the generated definition from memory. Only this non-secret
+            # service description must be readable by the enrolling account.
+            subprocess.run(["sudo", "-n", "/usr/bin/install", "-T", "-o", "root", "-g", "root", "-m", "0644",
+                            "--", "/dev/stdin", unit_path], input=unit.encode("utf-8"), check=True, timeout=20)
+            _check_launcher_unit_owner(unit_path, unit, unit, installed=True)
             subprocess.check_call(["sudo", "-n", "systemctl", "daemon-reload"], timeout=20)
             loaded = _launcher_systemd_state()
             if (loaded["LoadState"] != "loaded" or loaded["FragmentPath"] != unit_path
@@ -2758,6 +2789,110 @@ def _agent_payload_for_start(agent_id, name):
         return _consume_prefetched(agent_id, name)
     return fetch_agent(agent_id, name=name)
 
+
+# Optional containment-only bridge. Root-owned configuration is installed by the
+# separately reviewed host setup package, never by a dashboard response.
+def _pw_config(client_id, host_id):
+    import stat
+    from pathlib import Path
+    path = Path('/etc/infraveil-protected/bridge.json')
+    if os.name != 'posix' or not path.exists():
+        return None
+    for parent in (Path('/etc'), path.parent):
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or parent.resolve() != parent:
+            raise PermissionError('Unsafe protected bridge configuration directory')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or info.st_nlink != 1 or info.st_size > 4096:
+            raise PermissionError('Unsafe protected bridge configuration')
+        config = json.loads(os.read(fd,4097))
+    finally:
+        os.close(fd)
+    if (set(config) != {'version','client_id','host_id','uid'} or config['version'] != 1
+            or config['client_id'] != client_id or config['host_id'] != host_id
+            or type(config['uid']) is not int or config['uid'] <= 0 or config['uid'] != os.geteuid()):
+        raise PermissionError('Protected bridge scope does not match this launcher')
+    return config
+
+
+def _pw_request(message):
+    import stat
+    import struct
+    from pathlib import Path
+    path = Path('/run/infraveil-protected/control.sock')
+    for parent in (Path('/run'),path.parent):
+        info = parent.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or parent.resolve() != parent:
+            raise PermissionError('Unsafe local broker directory')
+    info = path.lstat()
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0:
+        raise PermissionError('Protected broker is not root-owned')
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as peer:
+        peer.settimeout(8)
+        peer.connect(str(path))
+        _,uid,_ = struct.unpack('3i',peer.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+        if uid != 0:raise PermissionError('Protected broker peer is not root')
+        peer.sendall(json.dumps(message,allow_nan=False).encode()+b'\n')
+        data=bytearray()
+        while not data.endswith(b'\n'):
+            chunk=peer.recv(4096)
+            if not chunk or len(data)+len(chunk)>65536:raise RuntimeError('Incomplete protected broker response')
+            data.extend(chunk)
+        result=json.loads(data)
+        if result.get('ok') is not True:raise RuntimeError('Local broker refused the request')
+        return result['result']
+
+
+_pw_results = {}
+
+
+def _pw_report(client_id,host_id):
+    try:
+        if not _pw_config(client_id,host_id):return None
+        inventory=_pw_request({'version':1,'action':'inventory'})
+        # Setup delegates containment, not a broad owner/operator grant. A
+        # misconfigured grant is refused even though the broker is trusted.
+        if inventory.get('role') != 'containment':raise PermissionError('Expected containment-only grant')
+        return {'version':1,'ready':True,'workloads':inventory['workloads'],'results':list(_pw_results.values())[-16:]}
+    except Exception:
+        return {'version':1,'ready':False,'workloads':[],'results':list(_pw_results.values())[-16:]}
+
+
+def _pw_apply(requests,client_id,host_id):
+    if not isinstance(requests,list) or len(requests)>1:return
+    try:
+        if not _pw_config(client_id,host_id):return
+    except Exception:
+        return
+    for operation in requests:
+        if not isinstance(operation,dict) or set(operation)!={'id','workload_id','uuid','generation','revision','mode','deadline'}:continue
+        operation_id=operation.get('id')
+        if not isinstance(operation_id,str) or not re.fullmatch('[a-f0-9]{32}',operation_id):continue
+        if operation_id in _pw_results:continue
+        result={'id':operation_id,'state':'refused'}
+        try:
+            deadline=operation['deadline']
+            if type(deadline) not in (int,float) or not time.time()<deadline<=time.time()+90:raise ValueError('Expired containment intent')
+            if operation['mode'] not in {'quarantined','frozen'}:raise PermissionError('Permission expansion refused')
+            if type(operation['revision']) is not int or operation['revision']<1:raise ValueError('Invalid revision')
+            if not re.fullmatch('[a-z][a-z0-9-]{0,23}',operation['workload_id']):raise ValueError('Invalid workload')
+            if not re.fullmatch('[a-f0-9]{32}',operation['generation']):raise ValueError('Invalid generation')
+            if str(uuid.UUID(operation['uuid']))!=operation['uuid']:raise ValueError('Invalid VM UUID')
+            inventory=_pw_request({'version':1,'action':'inventory'})
+            if inventory.get('role')!='containment':raise PermissionError('Expected containment-only grant')
+            # Any ambiguity after this point stays uncertain. Neither launcher
+            # restart nor reconnect obtains an automatic retry instruction.
+            result['state']='uncertain'
+            reply=_pw_request({'version':1,'action':'set_mode','workload':operation['workload_id'],
+                'target_uuid':operation['uuid'],'generation':operation['generation'],'revision':operation['revision'],
+                'mode':operation['mode'],'operation_id':operation_id})
+            result['state']='completed' if reply.get('phase')=='completed' else 'uncertain'
+        except Exception:
+            pass
+        _pw_results[operation_id]=result
+        while len(_pw_results)>16:_pw_results.pop(next(iter(_pw_results)))
 def _launcher_status_payload():
     _promote_healthy_candidates()
     now = time.time()
@@ -3125,6 +3260,9 @@ def sync():
         "command_protocol_version": 2,
         "launcher_status": _launcher_status_payload(),
     }
+    protected_report = _pw_report(CLIENT_ID, LAUNCHER_HOST_ID)
+    if protected_report is not None:
+        sync_payload['protected_workloads'] = protected_report
     if sent_cache_ack:
         sync_payload["cache_purge_ack"] = sent_cache_ack
     if sent_agent_acks:
@@ -3162,6 +3300,7 @@ def sync():
         control_plane_online = False
         return False
 
+    _pw_apply(data.get('protected_requests', []), CLIENT_ID, LAUNCHER_HOST_ID)
     _clear_delivered_cache_purge_acks(sent_cache_ack, sent_agent_acks)
     accepted_command_result_ids = data.get("accepted_command_result_ids")
     if not isinstance(accepted_command_result_ids, list):
