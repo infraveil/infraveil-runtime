@@ -988,6 +988,31 @@ def _payload_cache_path(agent_id, slot="current"):
 def _record_spawn(agent_id, payload, payload_hash, candidate_version="", persist_state=True):
     meta = _runtime_meta(agent_id)
     meta_before = dict(meta)
+    # Preserve the source and contract of the active cache before staging a
+    # candidate. A stale or unreadable cache cannot become rollback authority.
+    meta.pop("rollback_previous", None)
+    current_path = _payload_cache_path(agent_id)
+    if os.path.isfile(current_path):
+        try:
+            with open(current_path, "r", encoding="utf-8") as cache_file:
+                active_payload = _decrypt_runtime_cache_text(cache_file.read())
+            active_hash = hashlib.sha256(active_payload.encode("utf-8")).hexdigest()
+            expected_hash = str(meta.get("active_source_hash") or "")
+            blocked_hash = str(meta.get("blocked_source_hash") or "")
+            if (active_payload and re.fullmatch(r"[0-9a-f]{64}", expected_hash)
+                    and hmac.compare_digest(active_hash, expected_hash)
+                    and blocked_hash != "unknown"
+                    and (not re.fullmatch(r"[0-9a-f]{64}", blocked_hash)
+                         or not hmac.compare_digest(active_hash, blocked_hash))
+                    and meta.get("active_runtime_version") and meta.get("last_payload_hash")):
+                _require_agent_source_security_epoch(active_payload)
+                meta["rollback_previous"] = {
+                    "source_hash": active_hash,
+                    "runtime_version": str(meta["active_runtime_version"]),
+                    "contract_hash": str(meta["last_payload_hash"]),
+                }
+        except (OSError, RuntimeError, ValueError):
+            pass
     meta["last_start_at"] = time.time()
     meta["last_payload"] = ""
     meta.pop("last_payload_encrypted", None)
@@ -1033,6 +1058,7 @@ def _promote_candidate(agent_id):
         meta["active_runtime_version"] = promoted_version
         meta["active_source_hash"] = promoted_hash
         meta["blocked_runtime_version"] = ""
+        meta["blocked_source_hash"] = ""
         meta["last_promoted_at"] = time.time()
         if not _persist_runtime_state():
             meta.clear()
@@ -1049,31 +1075,67 @@ def _rollback_candidate(agent_id, name):
     failed_version = str(meta.get("candidate_version") or "")
     failed_hash = str(meta.get("candidate_payload_hash") or "")
     meta["candidate_command_outcome"] = "failed"
+    meta["blocked_source_hash"] = failed_hash if re.fullmatch(r"[0-9a-f]{64}", failed_hash) else "unknown"
     candidate = _payload_cache_path(agent_id, "candidate")
     previous = _payload_cache_path(agent_id, "previous")
     current = _payload_cache_path(agent_id)
     try:
+        if not re.fullmatch(r"[0-9a-f]{64}", failed_hash):
+            raise RuntimeError("candidate source hash is unavailable")
         if os.path.isfile(candidate):
             os.remove(candidate)
-        else:
-            current_payload = None
-            if os.path.isfile(current):
-                try:
-                    with open(current, "r", encoding="utf-8") as cache_file:
-                        current_payload = _decrypt_runtime_cache_text(cache_file.read())
-                except Exception:
-                    current_payload = None
-            current_hash = hashlib.sha256((current_payload or "").encode("utf-8")).hexdigest() if current_payload is not None else ""
-            if current_hash and failed_hash and hmac.compare_digest(current_hash, failed_hash):
-                if not os.path.isfile(previous):
-                    raise RuntimeError("last-known-good cache is missing after partial promotion")
-                os.replace(previous, current)
+        current_payload = None
+        if os.path.isfile(current):
+            try:
+                with open(current, "r", encoding="utf-8") as cache_file:
+                    current_payload = _decrypt_runtime_cache_text(cache_file.read())
+            except Exception:
+                current_payload = None
+        current_hash = hashlib.sha256((current_payload or "").encode("utf-8")).hexdigest() if current_payload is not None else ""
+        if current_hash and hmac.compare_digest(current_hash, failed_hash):
+            if not os.path.isfile(previous):
+                raise RuntimeError("last-known-good cache is missing after partial promotion")
+            with open(previous, "r", encoding="utf-8") as cache_file:
+                previous_payload = _decrypt_runtime_cache_text(cache_file.read())
+            previous_hash = hashlib.sha256((previous_payload or "").encode("utf-8")).hexdigest()
+            if not previous_payload or hmac.compare_digest(previous_hash, failed_hash):
+                raise RuntimeError("no distinct verified previous cache is available")
+            _require_agent_source_security_epoch(previous_payload)
+            previous_state = meta.get("rollback_previous")
+            if (not isinstance(previous_state, dict)
+                    or set(previous_state) != {"source_hash", "runtime_version", "contract_hash"}
+                    or not isinstance(previous_state.get("source_hash"), str)
+                    or not hmac.compare_digest(previous_state["source_hash"], previous_hash)
+                    or not isinstance(previous_state.get("runtime_version"), str)
+                    or not previous_state["runtime_version"]
+                    or not isinstance(previous_state.get("contract_hash"), str)
+                    or not previous_state["contract_hash"]):
+                raise RuntimeError("previous cache has no matching verified runtime state")
+            os.replace(previous, current)
+            meta["active_source_hash"] = previous_hash
+            meta["active_runtime_version"] = previous_state["runtime_version"]
+            meta["last_payload_hash"] = previous_state["contract_hash"]
         with open(current, "r", encoding="utf-8") as cache_file:
             restored_payload = _decrypt_runtime_cache_text(cache_file.read())
         restored_hash = hashlib.sha256((restored_payload or "").encode("utf-8")).hexdigest() if restored_payload is not None else ""
         if not restored_payload or (failed_hash and hmac.compare_digest(restored_hash, failed_hash)):
             raise RuntimeError("rollback cache still contains the blocked candidate")
     except Exception as exc:
+        # Remove a still-blocked current file even if state persistence fails.
+        # An interrupted rollback must not leave a replayable fallback cache.
+        if re.fullmatch(r"[0-9a-f]{64}", failed_hash):
+            try:
+                with open(current, "r", encoding="utf-8") as cache_file:
+                    remaining = _decrypt_runtime_cache_text(cache_file.read())
+                remaining_hash = hashlib.sha256(remaining.encode("utf-8")).hexdigest()
+                if remaining and hmac.compare_digest(remaining_hash, failed_hash):
+                    os.remove(current)
+            except OSError:
+                pass
+        try:
+            _persist_runtime_state()
+        except Exception:
+            pass
         _append_local_audit(
             "agent_candidate_rollback_failed",
             agent_id=agent_id,
@@ -1083,6 +1145,7 @@ def _rollback_candidate(agent_id, name):
         return False
     for key in ("candidate_payload_hash", "candidate_contract_hash", "candidate_version", "candidate_started_at", "candidate_health_ok", "candidate_health_observed_at"):
         meta.pop(key, None)
+    meta.pop("rollback_previous", None)
     meta["blocked_runtime_version"] = failed_version
     meta["last_rollback_at"] = time.time()
     meta["rollback_count"] = int(meta.get("rollback_count", 0) or 0) + 1
@@ -1300,6 +1363,18 @@ def _spawn_from_cached_payload(agent_id, name):
         enc = meta.get("last_payload_encrypted") or ""
     payload = _decrypt_runtime_cache_text(enc)
     if not payload:
+        return False
+    source_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    blocked_hash = str(meta.get("blocked_source_hash") or "")
+    candidate_hash = str(meta.get("candidate_payload_hash") or "")
+    active_hash = str(meta.get("active_source_hash") or "")
+    candidate_failed = bool(meta.get("blocked_runtime_version") or meta.get("candidate_command_outcome") == "failed")
+    if (blocked_hash == "unknown"
+            or (re.fullmatch(r"[0-9a-f]{64}", blocked_hash) and hmac.compare_digest(source_hash, blocked_hash))
+            or (candidate_failed and re.fullmatch(r"[0-9a-f]{64}", candidate_hash)
+                and hmac.compare_digest(source_hash, candidate_hash))
+            or (re.fullmatch(r"[0-9a-f]{64}", active_hash) and not hmac.compare_digest(source_hash, active_hash))):
+        log_agent("FALLBACK BLOCKED", agent_id, name, "cached payload has blocked or mismatched source identity", level="ERR")
         return False
     try:
         _require_agent_source_security_epoch(payload)

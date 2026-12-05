@@ -4108,6 +4108,85 @@ _health_monitor_loop = _agent_service_supervisor._health_monitor_loop
 def _validated_external_service_spec(service):
     return _agent_service_planner.external_service_spec(service)
 
+
+_EXTERNAL_BINDING_SOCKET = "/run/infraveil/external-service-verifier.sock"
+
+
+def _external_service_binding(spec):
+    """Ask the root-owned host verifier to approve this exact service and listener.
+
+    The verifier must compare the tuple against an operator-owned registration,
+    bind the unit's current invocation to its cgroup, and prove the IPv4 listener
+    belongs to that cgroup. Missing verifier or uncertain identity fails closed.
+    """
+    import stat
+    import struct
+
+    if not sys.platform.startswith("linux") or not hasattr(socket, "SO_PEERCRED"):
+        return False, "", "host-verifier-unavailable"
+    if not isinstance(spec, dict):
+        return False, "", "external-service-unregistered"
+    name = spec.get("name")
+    unit = spec.get("unit")
+    directory = spec.get("working_directory")
+    port = spec.get("port")
+    if not (isinstance(name, str) and isinstance(unit, str)
+            and isinstance(directory, str) and type(port) is int and 1 <= port <= 65535):
+        return False, "", "external-service-unregistered"
+    request_data = {
+        "version": 1, "nonce": uuid.uuid4().hex,
+        "client_id": CLIENT_ID, "agent_id": AGENT_ID,
+        "service": name, "unit": unit,
+        "working_directory": directory, "port": port,
+    }
+    try:
+        for path in ("/run", "/run/infraveil"):
+            info = os.lstat(path)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                    or info.st_mode & 0o022):
+                return False, "", "host-verifier-untrusted"
+        info = os.lstat(_EXTERNAL_BINDING_SOCKET)
+        if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0 or info.st_gid != os.getegid() or stat.S_IMODE(info.st_mode) != 0o660):
+            return False, "", "host-verifier-untrusted"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(6.0)
+            connection.connect(_EXTERNAL_BINDING_SOCKET)
+            peer = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _pid, peer_uid, _gid = struct.unpack("3i", peer)
+            if peer_uid != 0:
+                return False, "", "host-verifier-untrusted"
+            connection.sendall(json.dumps(request_data, separators=(",", ":")).encode("utf-8") + b"\n")
+            with connection.makefile("rb") as response_stream:
+                raw_response = response_stream.readline(4097)
+        if len(raw_response) > 4096 or not raw_response.endswith(b"\n"):
+            return False, "", "host-verifier-response-invalid"
+        response = json.loads(raw_response)
+        expected = {**request_data, "approved": True}
+        if (type(response) is not dict or any(response.get(key) != value for key, value in expected.items())
+                or response.get("approved") is not True):
+            return False, "", "host-verifier-denied"
+        invocation = response.get("invocation_id")
+        if (not isinstance(invocation, str) or not re.fullmatch(r"[0-9a-f]{32}", invocation)
+                or invocation == "0" * 32):
+            return False, "", "host-verifier-response-invalid"
+        return True, invocation, "verified"
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return False, "", "host-verifier-unavailable"
+
+
+def _ack_external_journal_pending(name, pending_path, cursor_path, unit, invocation):
+    if os.path.isfile(pending_path):
+        try:
+            with open(pending_path, encoding="utf-8") as pending_file:
+                pending = json.load(pending_file)
+        except (OSError, ValueError, UnicodeError):
+            pending = None
+        if not isinstance(pending, dict) or pending.get("unit") != unit or pending.get("invocation_id") != invocation:
+            os.remove(pending_path)
+            _journal_sync_directory(pending_path)
+            raise ValueError("Journal pending record has no current approved unit invocation")
+    _ack_journal_pending(name, pending_path, cursor_path)
+
 def _systemd_unit_properties(unit):
     if os.name == "nt" or not shutil.which("systemctl"):
         return {"active_state": "unsupported", "sub_state": "unsupported", "pid": 0, "exit_status": 0}
@@ -4154,9 +4233,11 @@ def _systemd_unit_properties(unit):
 def _external_service_status(spec):
     import psutil
 
+    binding_ok, _invocation, binding_reason = _external_service_binding(spec)
     properties = _systemd_unit_properties(str(spec.get("unit") or ""))
     pid = int(properties.get("pid") or 0)
     result = {
+        "identity_bound": binding_ok,
         **properties,
         "alive": properties.get("active_state") == "active",
         "cpu_percent": 0.0,
@@ -4178,9 +4259,13 @@ def _external_service_status(spec):
             result["memory_percent"] = round(float(process.memory_percent() or 0.0), 3)
         except Exception:
             pass
-    healthy, reason = _service_is_healthy(spec)
-    result["healthy"] = bool(result["alive"] and healthy)
-    result["health_reason"] = reason
+    if binding_ok:
+        healthy, reason = _service_is_healthy(spec)
+        result["healthy"] = bool(result["alive"] and healthy)
+        result["health_reason"] = reason
+    else:
+        result["healthy"] = False
+        result["health_reason"] = "identity:" + binding_reason
     return result
 
 def _record_delivery_observation(success):
@@ -4269,8 +4354,14 @@ def _tail_external_systemd_logs(name, spec, generation):
                                   "last_record_ts": 0, "last_ack_ts": 0, "pending_since": 0}
     backoff = 1.0
     while not _shutdown and generation == _service_generation:
+        binding_ok, invocation, _binding_reason = _external_service_binding(spec)
+        if not binding_ok:
+            _journal_capture_failure(name)
+            time.sleep(backoff)
+            backoff = min(30.0, backoff * 2.0)
+            continue
         try:
-            _ack_journal_pending(name, pending_path, cursor_path)
+            _ack_external_journal_pending(name, pending_path, cursor_path, unit, invocation)
         except Exception:
             _journal_capture_failure(name)
             time.sleep(backoff)
@@ -4319,6 +4410,13 @@ def _tail_external_systemd_logs(name, spec, generation):
                         raise ValueError("Journal did not return JSON records")
                     if not next_cursor:
                         raise ValueError("Journal record has no cursor")
+                    if (record.get("_SYSTEMD_UNIT") != unit
+                            or str(record.get("_SYSTEMD_INVOCATION_ID") or "").lower() != invocation):
+                        _journal_atomic_write(cursor_path, next_cursor.encode("utf-8"))
+                        continue
+                    still_bound, current_invocation, _reason = _external_service_binding(spec)
+                    if not still_bound or current_invocation != invocation:
+                        raise RuntimeError("External journal identity changed")
                     _external_log_health[name]["last_record_ts"] = time.time()
                     if message:
                         level = _journal_log_level(record, message)
@@ -4333,11 +4431,12 @@ def _tail_external_systemd_logs(name, spec, generation):
                             "phase": "external-runtime",
                         }, separators=(",", ":"))
                         event_id = "journal-" + hashlib.sha256((str(AGENT_ID) + ":" + unit + ":" + next_cursor).encode("utf-8")).hexdigest()
-                        pending = {"cursor": next_cursor, "at": time.time(), "payload": {
+                        pending = {"cursor": next_cursor, "at": time.time(),
+                                   "unit": unit, "invocation_id": invocation, "payload": {
                             "client_id": CLIENT_ID, "agent_id": AGENT_ID, "event_id": event_id,
                             "log": _bounded_agent_log(event)}}
                         _journal_atomic_write(pending_path, json.dumps(pending, separators=(",", ":")).encode("utf-8"))
-                        _ack_journal_pending(name, pending_path, cursor_path)
+                        _ack_external_journal_pending(name, pending_path, cursor_path, unit, invocation)
                     else:
                         _journal_atomic_write(cursor_path, next_cursor.encode("utf-8"))
             if not _shutdown and generation == _service_generation:
@@ -5603,6 +5702,23 @@ def _run_aiohttp_gateway(
                 return response
 
         route, svc, port = _gateway_route_target(manifest, path)
+        if str(manifest.get("mode") or "process").lower() == "external-process" and svc and port:
+            selected = _external_service_specs.get(str(svc.get("name") or ""))
+            if not selected or selected.get("port") != port or selected.get("unit") != svc.get("unit"):
+                ctx["decision_reason"] = "external_target_unregistered"
+                report(502)
+                close_body_spool()
+                return web.Response(status=502, text="External route target is not approved.")
+            try:
+                binding_ok, _invocation, _reason = await asyncio.wait_for(
+                    asyncio.to_thread(_external_service_binding, selected), timeout=7.0)
+            except (asyncio.TimeoutError, OSError):
+                binding_ok = False
+            if not binding_ok:
+                ctx["decision_reason"] = "external_target_unverified"
+                report(502)
+                close_body_spool()
+                return web.Response(status=502, text="External route target is not verified.")
         if not svc or not port:
             ctx["decision_reason"] = "route_target_missing"
             report(502)
@@ -6192,6 +6308,21 @@ def run_external_process_mode(zip_bytes, manifest):
     global _service_health_specs, _service_health_failures, _service_output_tail
     global _external_service_specs, _service_generation, _current_payload_started_at, _current_manifest_summary
 
+    # Refuse an unapproved external manifest before stopping any owned service or
+    # replacing the active package workspace. Recheck at the sensitive sinks.
+    approved_specs = {}
+    for raw_service in manifest.get("services", []):
+        spec = _validated_external_service_spec(raw_service)
+        binding_ok, _invocation, reason = _external_service_binding(spec)
+        if not binding_ok:
+            raise RuntimeError("External service requires current host approval: " + reason)
+        name = spec["name"]
+        if name in approved_specs:
+            raise RuntimeError(f"Duplicate external service name: {name}")
+        approved_specs[name] = spec
+    if not approved_specs:
+        raise RuntimeError("External-process manifest requires at least one service")
+
     previous_gateway = _gateway_thread if hasattr(_gateway_thread, "is_alive") else None
     _payload_mode = "restarting"
     _shutdown = True
@@ -6219,25 +6350,17 @@ def run_external_process_mode(zip_bytes, manifest):
     _service_health_specs = {}
     _service_health_failures = {}
     _service_output_tail = {}
-    _external_service_specs = {}
+    _external_service_specs = approved_specs
     _current_manifest_summary = _summarize_manifest(manifest)
     _current_payload_started_at = time.time()
 
-    for raw_service in manifest.get("services", []):
-        spec = _validated_external_service_spec(raw_service)
-        name = spec["name"]
-        if name in _external_service_specs:
-            raise RuntimeError(f"Duplicate external service name: {name}")
-        _external_service_specs[name] = spec
+    for name, spec in approved_specs.items():
         _service_health_specs[name] = dict(spec)
         _service_health_failures[name] = 0
         report_log(
             f"[INFO] Observing external service [{name}] via systemd unit {spec['unit']} "
             f"and health http://127.0.0.1:{spec['port']}{spec['health']}"
         )
-
-    if not _external_service_specs:
-        raise RuntimeError("External-process manifest requires at least one service")
 
     health_deadline = time.time() + 30
     while True:
