@@ -324,6 +324,7 @@ _gateway_thread = None
 _gateway_process = None
 _shutdown = False
 _service_processes = {}
+_app_restart_result = {}
 _service_specs = {}
 _service_restart_counts = {}
 _service_restart_windows = {}
@@ -1295,7 +1296,7 @@ def _clear_payload_failures():
     _payload_failures = []
 
 def heartbeat():
-    global _pending_cache_purge_ack, _completed_cache_purge_request_id
+    global _pending_cache_purge_ack, _completed_cache_purge_request_id, _app_restart_result
     try:
         import psutil
         cpu = psutil.cpu_percent(interval=None)
@@ -1318,6 +1319,7 @@ def heartbeat():
             "restart_budget_exhausted": _service_restart_counts.get(name, 0) > SERVICE_RESTART_MAX_ATTEMPTS,
             "health_failures": _service_health_failures.get(name, 0),
             "manager": "agent",
+            "instance": getattr(proc, "_iv_instance", "") if proc is not None and proc.poll() is None else "",
         }
         for name in list(_service_specs)
         for proc in [_service_processes.get(name)]
@@ -1334,6 +1336,8 @@ def heartbeat():
 
     runtime = {
         **_runtime_capability_summary(),
+        "app_restart_protocol": int(sys.platform.startswith("linux")),
+        "app_restart_host": LAUNCHER_HOST_ID,
         "pid": os.getpid(),
         "control_plane_online": _control_plane_online,
         "payload_hash": _current_payload_hash,
@@ -1378,6 +1382,9 @@ def heartbeat():
         if not _persist_cache_purge_state():
             raise RuntimeError("Could not persist pending cache purge acknowledgement")
         heartbeat_payload["cache_purge_ack"] = sent_cache_ack
+    sent_restart = dict(_app_restart_result)
+    if sent_restart:
+        heartbeat_payload["app_restart_result"] = sent_restart
     r = _request_with_retries("POST", "/agent/heartbeat", payload=heartbeat_payload, timeout=10, attempts=2)
     if r.status_code == 423:
         raise _workspace_locked_from_response(r)
@@ -1386,6 +1393,8 @@ def heartbeat():
     data = r.json()
     if not isinstance(data, dict):
         raise RuntimeError("Heartbeat response is not a JSON object")
+    if sent_restart and data.get("app_restart_result_ack") == sent_restart["command_id"] and sent_restart == _app_restart_result:
+        _app_restart_result = {}
     _gateway_minutes.acknowledge(gateway_report, data.get("gateway_observations_ack"))
     _gateway_spool.acknowledge(gateway_report, data.get("gateway_observations_ack"))
     if sent_cache_ack and _pending_cache_purge_ack == sent_cache_ack:
@@ -1423,6 +1432,8 @@ def heartbeat():
             continuity_allowed=data.get("billing_continuity_allowed") is True,
             runtime_stop_required=False,
         )
+    if data.get("app_restart") and _restart_managed_application(data["app_restart"]):
+        return {**data, "report_app_restart": True}
     return data
 
 def fetch_payload():
@@ -3506,6 +3517,10 @@ class AgentServiceSupervisor:
             code = proc.wait()
             if self._state.process(name) is proc:
                 self._state.discard_process(name)
+            if getattr(proc, "_iv_operator_restart", False):
+                # The operator path owns this one replacement. The automatic
+                # retry loop must not race it or debit the crash-restart budget.
+                return
             intentional_shutdown = self._state.shutdown() or generation != self._state.generation()
             expected_signal_exit = code in (-9, -15)
             level = "info" if code == 0 or (intentional_shutdown and expected_signal_exit) else "error"
@@ -3607,6 +3622,8 @@ class AgentServiceSupervisor:
                     reason = f"systemd:{status.get('active_state')}/{status.get('sub_state')} health:{status.get('health_reason')}"
                 else:
                     healthy, reason = self._effects.health_probe(spec)
+                    if self._state.process(name) is not proc:
+                        continue
                 if healthy:
                     self._state.put_health_observed(name, self._effects.now())
                     self._state.put_health_failure(name, 0)
@@ -4476,6 +4493,8 @@ def _start_service_process(name, runtime, start, cwd, env):
         probe = _reserve_runtime_port("127.0.0.1", port)
         probe.close()
     env = dict(env)
+    instance = os.urandom(16).hex()
+    env["INFRAVEIL_SERVICE_INSTANCE"] = instance
     env.pop("INFRAVEIL_LISTEN_FD", None)
     if listener is not None:
         env["INFRAVEIL_LISTEN_FD"] = str(listener.fileno())
@@ -4499,6 +4518,7 @@ def _start_service_process(name, runtime, start, cwd, env):
 
     try:
         proc = subprocess.Popen(**popen_kwargs)
+        proc._iv_instance = instance
         _service_processes[name] = proc
         _service_health_failures[name] = 0
         _service_health_observed_at[name] = 0.0
@@ -4520,6 +4540,80 @@ def _start_service_process(name, runtime, start, cwd, env):
     except Exception as e:
         report_log(f"[ERROR] Failed to start service [{name}]: {e}")
         return None
+
+def _restart_managed_application(offer):
+    """Replace the reviewed native process group using its existing launch spec."""
+    global _app_restart_result
+    if not isinstance(offer, dict) or not offer.get("command_id"):
+        return False
+    command_id = offer["command_id"]
+    if _app_restart_result.get("command_id") == command_id:
+        return False
+    name = offer.get("service")
+    instance = offer.get("instance")
+    result = {"command_id": command_id, "instance": instance, "status": "failed"}
+    _app_restart_result = result
+    try:
+        proc = _service_processes.get(name)
+        spec = _service_specs.get(name)
+        if (not sys.platform.startswith("linux") or _shutdown or _payload_mode != "process"
+                or offer.get("agent_id") != AGENT_ID or offer.get("launcher_host_id") != LAUNCHER_HOST_ID
+                or offer.get("expected_payload_hash") != _current_payload_hash
+                or time.time() >= offer.get("expires_at", 0) or not spec or not proc
+                or not instance or getattr(proc, "_iv_instance", None) != instance or proc.poll() is not None
+                or os.getpgid(proc.pid) != proc.pid):
+            raise RuntimeError("Application target changed")
+        import psutil
+        # A daemonized child can leave the launch group. Refuse a partial
+        # restart rather than signal a sibling or start a duplicate service.
+        descendants = psutil.Process(proc.pid).children(recursive=True)
+        for child in psutil.Process(os.getpid()).children(recursive=True):
+            try:
+                if os.getpgid(child.pid) != proc.pid and (child in descendants or child.environ().get("INFRAVEIL_SERVICE_INSTANCE") == instance):
+                    raise RuntimeError("Application has a detached child")
+            except (ProcessLookupError, psutil.NoSuchProcess, psutil.ZombieProcess):
+                continue
+        proc._iv_operator_restart = True
+        os.killpg(proc.pid, signal.SIGTERM)
+        for grace, force in ((2.0, False), (1.5, True)):
+            if force:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    break
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline:
+                proc.poll()
+                # Reap only adopted children from this process group. A zombie
+                # cannot release its group ID until the Linux subreaper waits.
+                for child in psutil.Process(os.getpid()).children():
+                    if child.pid == proc.pid:
+                        continue
+                    try:
+                        if os.getpgid(child.pid) == proc.pid and child.status() == psutil.STATUS_ZOMBIE:
+                            os.waitpid(child.pid, os.WNOHANG)
+                    except (ChildProcessError, ProcessLookupError, psutil.NoSuchProcess):
+                        continue
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.04)
+            else:
+                continue
+            break
+        else:
+            raise RuntimeError("Previous application group still present")
+        if _shutdown or _service_specs.get(name) is not spec or proc.poll() is None:
+            raise RuntimeError("Application lifecycle changed")
+        replacement = _start_service_process(name, spec["runtime"], spec["start"], spec["cwd"], spec["env"])
+        if replacement is None or replacement.poll() is not None:
+            raise RuntimeError("Replacement application did not start")
+        result.update(status="started", replacement_instance=replacement._iv_instance)
+        _append_local_audit("application_restarted", service=name, command_id=command_id, pid=replacement.pid)
+    except Exception as exc:
+        _append_local_audit("application_restart_failed", service=name, command_id=command_id, reason=str(exc)[:160])
+    return True
 
 def _route_matches(pattern, path):
     pattern = str(pattern or "/*")
@@ -6499,7 +6593,9 @@ def main():
         try:
             _sync_security_policy()
             try:
-                heartbeat()
+                response = heartbeat()
+                if isinstance(response, dict) and response.get("report_app_restart"):
+                    heartbeat()
                 _set_control_plane_status(True, "heartbeat ok")
             except WorkspaceLocked as locked_exc:
                 _enter_workspace_locked_idle(locked_exc)
