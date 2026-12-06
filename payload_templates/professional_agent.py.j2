@@ -5589,7 +5589,14 @@ def _run_aiohttp_gateway(
                 connected_socket = transport.get_extra_info("socket") if transport else None
                 if connected_socket is None or connected_socket.fileno() < 0:
                     raise ExternalBindingError("Connected external socket is unavailable")
-                approved, _invocation, _reason = await verified_external_binding(self.spec, connected_socket)
+                approved, _invocation, reason = await verified_external_binding(self.spec, connected_socket)
+                if not approved and reason in {
+                        "host-verifier-denied", "host-verifier-response-invalid", "host-verifier-unavailable"}:
+                    # A verifier read can lose a changing /proc descriptor or
+                    # a bounded peer slot. Reprove the same held socket once;
+                    # never send HTTP or WebSocket bytes on either refusal.
+                    await asyncio.sleep(0.05)
+                    approved, _invocation, _reason = await verified_external_binding(self.spec, connected_socket)
                 if not approved:
                     raise ExternalBindingError("Connected external route target is unverified")
                 return connection
