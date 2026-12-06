@@ -4112,7 +4112,7 @@ def _validated_external_service_spec(service):
 _EXTERNAL_BINDING_SOCKET = "/run/infraveil/external-service-verifier.sock"
 
 
-def _external_service_binding(spec):
+def _external_service_binding(spec, connected_socket=None):
     """Ask the root-owned host verifier to approve this exact service and listener.
 
     The verifier must compare the tuple against an operator-owned registration,
@@ -4121,6 +4121,7 @@ def _external_service_binding(spec):
     """
     import stat
     import struct
+    import array
 
     if not sys.platform.startswith("linux") or not hasattr(socket, "SO_PEERCRED"):
         return False, "", "host-verifier-unavailable"
@@ -4139,6 +4140,8 @@ def _external_service_binding(spec):
         "service": name, "unit": unit,
         "working_directory": directory, "port": port,
     }
+    if connected_socket is not None:
+        request_data["proof"] = "connected"
     try:
         for path in ("/run", "/run/infraveil"):
             info = os.lstat(path)
@@ -4155,7 +4158,22 @@ def _external_service_binding(spec):
             _pid, peer_uid, _gid = struct.unpack("3i", peer)
             if peer_uid != 0:
                 return False, "", "host-verifier-untrusted"
-            connection.sendall(json.dumps(request_data, separators=(",", ":")).encode("utf-8") + b"\n")
+            encoded = json.dumps(request_data, separators=(",", ":")).encode("utf-8") + b"\n"
+            if connected_socket is None:
+                connection.sendall(encoded)
+            else:
+                descriptor = os.dup(connected_socket.fileno())
+                try:
+                    handles = array.array("i", [descriptor])
+                    sent = connection.sendmsg(
+                        [encoded], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, handles)],
+                    )
+                    if sent <= 0:
+                        raise OSError("Connected proof request was not sent")
+                    if sent < len(encoded):
+                        connection.sendall(encoded[sent:])
+                finally:
+                    os.close(descriptor)
             with connection.makefile("rb") as response_stream:
                 raw_response = response_stream.readline(4097)
         if len(raw_response) > 4096 or not raw_response.endswith(b"\n"):
@@ -4230,6 +4248,41 @@ def _systemd_unit_properties(unit):
         "memory_current_bytes": max(0, memory_current),
     }
 
+
+def _external_service_health(spec):
+    """Send no health request until its held TCP connection is proved."""
+    if not _service_health_url(spec):
+        return True, "no-healthcheck"
+    import http.client
+
+    path = str(spec.get("health") or "").strip()
+    if not path.startswith("/"):
+        path = "/" + path
+    connected = None
+    client = None
+    try:
+        connected = socket.create_connection(
+            ("127.0.0.1", spec["port"]), timeout=HTTP_CONNECT_TIMEOUT,
+        )
+        approved, _invocation, reason = _external_service_binding(spec, connected)
+        if not approved:
+            return False, "identity:" + reason
+        client = http.client.HTTPConnection(
+            "127.0.0.1", spec["port"], timeout=min(5, HTTP_READ_TIMEOUT),
+        )
+        client.sock = connected
+        client.request("GET", path, headers={"Connection": "close"})
+        status = client.getresponse().status
+        return 200 <= status < 400, str(status) if 200 <= status < 400 else f"http:{status}"
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if client is not None:
+            client.close()
+        elif connected is not None:
+            connected.close()
+
+
 def _external_service_status(spec):
     import psutil
 
@@ -4260,7 +4313,7 @@ def _external_service_status(spec):
         except Exception:
             pass
     if binding_ok:
-        healthy, reason = _service_is_healthy(spec)
+        healthy, reason = _external_service_health(spec)
         result["healthy"] = bool(result["alive"] and healthy)
         result["health_reason"] = reason
     else:
@@ -5493,6 +5546,45 @@ def _run_aiohttp_gateway(
     websocket_max_message = max(1024, min(16 * 1024 * 1024, int(gateway.get("websocket_max_message_bytes") or 1024 * 1024)))
     websocket_messages_per_minute = max(1, min(100000, int(gateway.get("websocket_messages_per_minute") or 600)))
     body_read_timeout = max(1, min(120, int(gateway.get("body_read_timeout_seconds") or 30)))
+    external_binding_slots = asyncio.Semaphore(16)
+
+    class ExternalBindingError(ConnectionError):
+        pass
+
+    class VerifiedExternalConnector(TCPConnector):
+        """Prove the connected socket before aiohttp sends HTTP or WS bytes."""
+
+        def __init__(self, spec):
+            super().__init__(force_close=True, limit=16, limit_per_host=16)
+            self.spec = dict(spec)
+
+        async def connect(self, req, traces, timeout):
+            if (req.proxy is not None or req.is_ssl() or req.url.scheme != "http"
+                    or req.url.host != "127.0.0.1" or req.url.port != self.spec["port"]):
+                raise ExternalBindingError("External route target changed")
+            try:
+                await asyncio.wait_for(external_binding_slots.acquire(), timeout=7)
+            except asyncio.TimeoutError as exc:
+                raise ExternalBindingError("External verifier capacity is unavailable") from exc
+            try:
+                connection = await super().connect(req, traces, timeout)
+                try:
+                    transport = connection.transport
+                    connected_socket = transport.get_extra_info("socket") if transport else None
+                    if connected_socket is None or connected_socket.fileno() < 0:
+                        raise ExternalBindingError("Connected external socket is unavailable")
+                    approved, _invocation, _reason = await asyncio.wait_for(
+                        asyncio.to_thread(_external_service_binding, self.spec, connected_socket),
+                        timeout=7,
+                    )
+                    if not approved:
+                        raise ExternalBindingError("Connected external route target is unverified")
+                    return connection
+                except BaseException:
+                    connection.close()
+                    raise
+            finally:
+                external_binding_slots.release()
 
     async def proxy_handler(request):
         raw_path = str(request.raw_path or "/").split("?", 1)[0] or "/"
@@ -5702,6 +5794,7 @@ def _run_aiohttp_gateway(
                 return response
 
         route, svc, port = _gateway_route_target(manifest, path)
+        proxy_client = request.app["client"]
         if str(manifest.get("mode") or "process").lower() == "external-process" and svc and port:
             selected = _external_service_specs.get(str(svc.get("name") or ""))
             if not selected or selected.get("port") != port or selected.get("unit") != svc.get("unit"):
@@ -5719,6 +5812,12 @@ def _run_aiohttp_gateway(
                 report(502)
                 close_body_spool()
                 return web.Response(status=502, text="External route target is not verified.")
+            proxy_client = request.app["external_clients"].get(str(svc.get("name") or ""))
+            if proxy_client is None or proxy_client.connector.spec != selected:
+                ctx["decision_reason"] = "external_target_unregistered"
+                report(502)
+                close_body_spool()
+                return web.Response(status=502, text="External route target is not approved.")
         if not svc or not port:
             ctx["decision_reason"] = "route_target_missing"
             report(502)
@@ -5735,7 +5834,12 @@ def _run_aiohttp_gateway(
 
         if is_websocket:
             try:
-                ws_client = await request.app["client"].ws_connect(upstream, headers=headers, max_msg_size=websocket_max_message)
+                ws_client = await proxy_client.ws_connect(upstream, headers=headers, max_msg_size=websocket_max_message)
+            except ExternalBindingError:
+                ctx["decision_reason"] = "external_target_unverified"
+                report(502, "websocket-connect-failed")
+                close_body_spool()
+                return web.Response(status=502, text="External route target is not verified.")
             except Exception as exc:
                 ctx["decision_reason"] = "websocket_upstream_unavailable"
                 report(502, "websocket-connect-failed")
@@ -5785,7 +5889,7 @@ def _run_aiohttp_gateway(
         downstream = None
         upstream_status = 0
         try:
-            async with request.app["client"].request(request.method, upstream, headers=headers, data=data, allow_redirects=False) as upstream_resp:
+            async with proxy_client.request(request.method, upstream, headers=headers, data=data, allow_redirects=False) as upstream_resp:
                 upstream_status = int(upstream_resp.status)
                 downstream = web.StreamResponse(status=upstream_resp.status)
                 response_connection_tokens = set()
@@ -5808,6 +5912,10 @@ def _run_aiohttp_gateway(
                 await downstream.write_eof()
                 report(upstream_resp.status)
                 return downstream
+        except ExternalBindingError:
+            ctx["decision_reason"] = "external_target_unverified"
+            report(502)
+            return web.Response(status=502, text="External route target is not verified.")
         except asyncio.TimeoutError as exc:
             if downstream is not None and downstream.prepared:
                 ctx["decision_reason"] = "upstream_response_truncated"
@@ -5837,17 +5945,37 @@ def _run_aiohttp_gateway(
 
     async def on_startup(app):
         app["client"] = ClientSession(timeout=client_timeout, auto_decompress=False)
+        app["external_clients"] = {}
+        if str(manifest.get("mode") or "process").lower() == "external-process":
+            for name, spec in _external_service_specs.items():
+                app["external_clients"][name] = ClientSession(
+                    timeout=client_timeout, auto_decompress=False, trust_env=False,
+                    cookie_jar=DummyCookieJar(), connector=VerifiedExternalConnector(spec),
+                )
+        auth_connector = None
         if mcp_auth_check_url:
+            if str(manifest.get("mode") or "process").lower() == "external-process":
+                _auth_route, auth_service, auth_port = _gateway_route_target(manifest, "/mcp")
+                auth_spec = _external_service_specs.get(str(auth_service.get("name") or "")) if auth_service else None
+                if (auth_spec and auth_spec.get("port") == auth_port
+                        and auth_spec.get("unit") == auth_service.get("unit")
+                        and mcp_auth_check_url == f"http://127.0.0.1:{auth_port}/mcp/auth-check"):
+                    auth_connector = VerifiedExternalConnector(auth_spec)
+            else:
+                auth_connector = TCPConnector(limit=4, limit_per_host=4)
+        if auth_connector is not None:
             # Separate from application proxy traffic: no environment proxy,
             # cookies, redirect authority or service-supplied configuration.
             app["mcp_auth_semaphore"] = asyncio.Semaphore(4)
             app["mcp_auth_client"] = ClientSession(
                 timeout=ClientTimeout(total=1, connect=1, sock_read=1),
-                connector=TCPConnector(limit=4, limit_per_host=4),
+                connector=auth_connector,
                 cookie_jar=DummyCookieJar(), trust_env=False, auto_decompress=False,
             )
 
     async def on_cleanup(app):
+        for external_client in app.get("external_clients", {}).values():
+            await external_client.close()
         client = app.get("client")
         if client:
             await client.close()
