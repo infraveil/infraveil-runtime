@@ -5546,7 +5546,28 @@ def _run_aiohttp_gateway(
     websocket_max_message = max(1024, min(16 * 1024 * 1024, int(gateway.get("websocket_max_message_bytes") or 1024 * 1024)))
     websocket_messages_per_minute = max(1, min(100000, int(gateway.get("websocket_messages_per_minute") or 600)))
     body_read_timeout = max(1, min(120, int(gateway.get("body_read_timeout_seconds") or 30)))
-    external_binding_slots = asyncio.Semaphore(16)
+    # The root verifier admits at most two active requests per agent process.
+    # Leave its other slot available to the independent health monitor.
+    external_binding_slots = asyncio.Semaphore(1)
+
+    async def verified_external_binding(spec, connected_socket=None):
+        try:
+            await asyncio.wait_for(external_binding_slots.acquire(), timeout=25)
+        except asyncio.TimeoutError:
+            return False, "", "host-verifier-capacity"
+        try:
+            worker = asyncio.create_task(asyncio.to_thread(
+                _external_service_binding, spec, connected_socket))
+        except BaseException:
+            external_binding_slots.release()
+            raise
+        # A timed-out thread may still be proving its socket. Keep its slot
+        # until it actually finishes, so a timeout cannot exceed peer capacity.
+        worker.add_done_callback(lambda _task: external_binding_slots.release())
+        try:
+            return await asyncio.wait_for(asyncio.shield(worker), timeout=7)
+        except asyncio.TimeoutError:
+            return False, "", "host-verifier-timeout"
 
     class ExternalBindingError(ConnectionError):
         pass
@@ -5562,29 +5583,19 @@ def _run_aiohttp_gateway(
             if (req.proxy is not None or req.is_ssl() or req.url.scheme != "http"
                     or req.url.host != "127.0.0.1" or req.url.port != self.spec["port"]):
                 raise ExternalBindingError("External route target changed")
+            connection = await super().connect(req, traces, timeout)
             try:
-                await asyncio.wait_for(external_binding_slots.acquire(), timeout=7)
-            except asyncio.TimeoutError as exc:
-                raise ExternalBindingError("External verifier capacity is unavailable") from exc
-            try:
-                connection = await super().connect(req, traces, timeout)
-                try:
-                    transport = connection.transport
-                    connected_socket = transport.get_extra_info("socket") if transport else None
-                    if connected_socket is None or connected_socket.fileno() < 0:
-                        raise ExternalBindingError("Connected external socket is unavailable")
-                    approved, _invocation, _reason = await asyncio.wait_for(
-                        asyncio.to_thread(_external_service_binding, self.spec, connected_socket),
-                        timeout=7,
-                    )
-                    if not approved:
-                        raise ExternalBindingError("Connected external route target is unverified")
-                    return connection
-                except BaseException:
-                    connection.close()
-                    raise
-            finally:
-                external_binding_slots.release()
+                transport = connection.transport
+                connected_socket = transport.get_extra_info("socket") if transport else None
+                if connected_socket is None or connected_socket.fileno() < 0:
+                    raise ExternalBindingError("Connected external socket is unavailable")
+                approved, _invocation, _reason = await verified_external_binding(self.spec, connected_socket)
+                if not approved:
+                    raise ExternalBindingError("Connected external route target is unverified")
+                return connection
+            except BaseException:
+                connection.close()
+                raise
 
     async def proxy_handler(request):
         raw_path = str(request.raw_path or "/").split("?", 1)[0] or "/"
@@ -5803,8 +5814,7 @@ def _run_aiohttp_gateway(
                 close_body_spool()
                 return web.Response(status=502, text="External route target is not approved.")
             try:
-                binding_ok, _invocation, _reason = await asyncio.wait_for(
-                    asyncio.to_thread(_external_service_binding, selected), timeout=7.0)
+                binding_ok, _invocation, _reason = await verified_external_binding(selected)
             except (asyncio.TimeoutError, OSError):
                 binding_ok = False
             if not binding_ok:
@@ -5949,7 +5959,8 @@ def _run_aiohttp_gateway(
         if str(manifest.get("mode") or "process").lower() == "external-process":
             for name, spec in _external_service_specs.items():
                 app["external_clients"][name] = ClientSession(
-                    timeout=client_timeout, auto_decompress=False, trust_env=False,
+                    timeout=ClientTimeout(total=None, sock_connect=30, sock_read=client_timeout.sock_read),
+                    auto_decompress=False, trust_env=False,
                     cookie_jar=DummyCookieJar(), connector=VerifiedExternalConnector(spec),
                 )
         auth_connector = None
