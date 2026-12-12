@@ -1360,6 +1360,27 @@ def _current_runtime_matches(home):
     return _runtime_marker(home) is not None and _runtime_ready()
 
 
+def _ensure_unpublished_pip(home, directory, venv_python, env):
+    # Some distributions create the interpreter before failing to seed pip.
+    # Verify its prefix before repairing the unpublished environment under the preparation lock.
+    probe = (
+        "import importlib.util, os, sys\n"
+        "def canonical(p): return os.path.normcase(os.path.realpath(p))\n"
+        "if canonical(sys.prefix) != canonical(sys.argv[1]) or sys.prefix == sys.base_prefix: sys.exit(4)\n"
+        "if importlib.util.find_spec('pip') is None: sys.exit(3)\n"
+    )
+    result = subprocess.run([venv_python, "-I", "-c", probe, directory], cwd=home, env=env, timeout=30, check=False)
+    if result.returncode == 0:
+        return
+    if result.returncode != 3:
+        raise RuntimeError("The setup interpreter does not identify this private virtual environment.")
+    seeded = subprocess.run([venv_python, "-I", "-m", "ensurepip", "--default-pip"],
+                            cwd=home, env=env, timeout=120, check=False)
+    if seeded.returncode:
+        raise RuntimeError("Could not prepare pip in the private setup environment. Install your Python venv package "
+                           "and get a fresh setup command. On Ubuntu or Debian the package is python3-venv.")
+
+
 def _prepare_runtime(home):
     if sys.version_info < MINIMUM_PYTHON:
         required = ".".join(str(value) for value in MINIMUM_PYTHON)
@@ -1389,8 +1410,12 @@ def _prepare_runtime(home):
             return venv_python
         _private_runtime_directory(directory)
         if not os.path.exists(venv_python):
+            if importlib.util.find_spec("venv") is None or importlib.util.find_spec("ensurepip") is None:
+                raise RuntimeError("Python virtual environment support is missing. On Ubuntu or Debian, run "
+                                   "'sudo apt-get update && sudo apt-get install python3-venv', then get a fresh setup command.")
             subprocess.check_call([sys.executable, "-I", "-m", "venv", "--copies", directory], cwd=home, env=env, timeout=120)
         _assert_runtime_path(venv_python, private=False)
+        _ensure_unpublished_pip(home, directory, venv_python, env)
         requirements_path = _path(directory, LOCK_FILE_NAME)
         _secure_write(requirements_path, _locked_requirements_text())
         subprocess.check_call([venv_python, '-I', '-m', 'pip', '--isolated', 'install', '--quiet', '--only-binary=:all:', '--require-hashes', '--index-url', 'https://pypi.org/simple', '--find-links', RUNTIME_WHEEL_INDEX, '--requirement', requirements_path], cwd=home, env=env, timeout=300)
