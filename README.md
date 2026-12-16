@@ -1,72 +1,47 @@
-# Infraveil customer-side runtime source
+# Infraveil Runtime
 
-Infraveil is a backend operations control plane. Its hosted dashboard coordinates
-operations; the installer, launcher, and service agents run on supported customer
-infrastructure. This public repository contains those customer-side components,
-not the proprietary hosted backend or customer workspace data.
+**Run your applications on your own Linux servers. See the code that handles a request, starts a process and responds when a release goes wrong.**
 
-## Follow the operating path
+Infraveil connects deployments, application health, logs and traffic policy in one [operations workspace](https://portal.infraveil.com/dashboard). You choose the servers, network and storage. The launcher and workload agent run there, alongside your services. For a supported managed application, you describe how to start it, where to send traffic and what healthy looks like. Your application code needs no Infraveil SDK.
 
-1. **Connect a server:** `payload_templates/infraveil.py` implements the Trust
-   Console setup, enrollment, review, and verified launcher installation flow.
-2. **Manage agents:** `payload_templates/launcher.py.j2` reconciles assigned agent
-   lifecycles, verifies runtime releases, supervises agent processes, and reports
-   host/runtime state to the control plane.
-3. **Operate services:** `payload_templates/professional_agent.py.j2` prepares
-   configured application releases, runs and supervises service processes, checks
-   health, applies bounded restart/recovery behavior, and operates configured
-   managed gateway routes and policy.
+[Connect a server](https://infraveil.com/documentation) · [Browse the source](https://repo.infraveil.com/) · [Dashboard source](https://github.com/infraveil/infraveil-dashboard) · [Architecture](https://whitepaper.infraveil.com/architecture)
 
-For supported supervised services, configuration describes the commands, health
-checks, persistent paths, and routes. Business logic does not need an Infraveil
-SDK. Process supervision is not instruction-level containment or an application
-sandbox. External-process observation has different ownership and recovery
-boundaries from managed-package supervision.
+## Follow a 503 from the gateway to the process
 
-## Files
+Suppose a checkout API starts returning HTTP 503 just after a deploy. Did the request reach the application? Did the new process start? Did it stay healthy? You can follow each question into the [workload agent](payload_templates/professional_agent.py.j2).
 
-- [Installer / Trust Console](payload_templates/infraveil.py)
-- [Launcher template](payload_templates/launcher.py.j2)
-- [Service-agent template](payload_templates/professional_agent.py.j2)
-- [Starter application example](payload_templates/starter_server.js.j2)
-- [Supporting local-ledger inspection tool](tools/verify-ledger.py)
-- [License](LICENSE)
+| Question | Where to look in the source |
+| --- | --- |
+| Which service should have answered? | `_gateway_route_target` matches the request path to a configured service. `_gateway_security_decision` evaluates the applicable traffic rules, including rate limits and web application firewall rules. |
+| Was the new release ready? | `_service_is_healthy` and `_health_monitor_loop` show how the agent checks a managed service. Compare the health result with application output and the release time. |
+| What did the runtime do next? | `_record_runtime_failure` and `_recover_managed_runtime` show how failures and recovery attempts are handled. `_cached_payload_verified` checks cached release material before reuse. |
+| Did customers recover? | Check the affected route again. An optional external HTTPS check can show the response seen outside the server. A running process alone cannot answer that question. |
 
-Browse these files at <https://repo.infraveil.com/> or clone this public scope:
+The same workspace can give a connected AI assistant scoped access through the [Model Context Protocol (MCP)](https://infraveil.com/documentation). Inspect recent observations with read access. Control requests depend on the connection, workspace permissions and the approvals required for the action.
+
+## What runs on the server
+
+- **[Trust Console and installer](payload_templates/infraveil.py)** — Review the selected server and software during enrollment. The installer verifies the launcher before installation.
+- **[Launcher](payload_templates/launcher.py.j2)** — Reconcile assigned agents, verify signed responses, start candidate versions and track whether they stay healthy. Follow `_promote_healthy_candidates` and `_rollback_candidate` to see how the launcher handles an agent update.
+- **[Workload agent](payload_templates/professional_agent.py.j2)** — Prepare application releases, supervise processes, collect output, check health and apply policy on managed routes. For a compatible service already owned by systemd, the agent can observe health and journal output while systemd retains process ownership.
+- **[Starter service](payload_templates/starter_server.js.j2)** — See a small Node.js application that the runtime can manage.
+- **[Local ledger verifier](tools/verify-ledger.py)** — Check the integrity of retained audit entries with standard Python. The optional `--head` argument compares the last hash with an anchor you supply.
+
+## Protected VM workloads
+
+**The upcoming launcher release includes four Protected VM slots per workspace on both Normal and Teams, at no extra charge.** A protected workload runs in a guest with its own Linux kernel on a compatible server you control.
+
+The workspace owner reviews setup for a specific server with a passkey. The updated launcher can then stage the approved setup package. The host owner verifies and installs it, provisions the guest and approves its resources and network access. Setup requires a supported Ubuntu 24.04 x86-64 host with KVM, QEMU, libvirt and AppArmor.
+
+For an approved guest, quarantine cuts network access and freeze also pauses execution. Restoring access requires a separate decision on the host. A plan allowance alone never creates a guest.
+
+## Inspect the published files
 
 ```sh
 git clone https://repo.infraveil.com/runtime.git
+cd runtime
 ```
 
-## Published source versus installed software
+The [public manifest](https://repo.infraveil.com/source-manifest.json) lists the size and SHA-256 of each of the seven published files, including this README and the [Apache 2.0 license](LICENSE). These are generic sources. The installer contains enrollment placeholders and the `.j2` files are templates. Use the [setup guide](https://infraveil.com/documentation) for installation and compare deployed software with the selected release and its installation receipts.
 
-The `.j2` files are templates. The public installer contains setup placeholders.
-Use the supported portal setup flow to enroll a server; copying these unconfigured
-files is not a personalized installation.
-
-Workspace settings, host identity, approved versions, rendering, and release
-selection affect installed bytes. A periodically synchronized public template is
-not proof that every host is running the same version. Compare your installation
-against its selected release and exact source/hash receipts. The public
-`source-manifest.json` identifies published file bytes; it is not an independent
-signature, security audit, or customer deployment attestation.
-
-## Operating documentation
-
-- [Platform and runtime operating model](https://infraveil.com/platform)
-- [Architecture](https://infraveil.com/how-it-works)
-- [Setup and operation](https://infraveil.com/documentation)
-- [Source and product boundaries](https://infraveil.com/transparency)
-- [Detailed architecture](https://whitepaper.infraveil.com/architecture)
-
-Gateway protection covers configured managed routes, not every listener on a
-host. Recovery depends on service configuration, available known-good releases,
-application data compatibility, and infrastructure. Selected operational data
-reaches the hosted control plane; customer-hosted applications do not imply that
-all information remains local. See the current website and privacy notice for
-the applicable data-handling and product boundaries.
-
-## License
-
-See the existing `LICENSE` file. Publishing inspectable source is not a claim of
-an independent external audit or universal recovery guarantees.
+Gateway rules cover traffic routed through the managed gateway. Restart and recovery depend on the service configuration, a usable release and compatible application data. Selected operational data reaches the hosted control plane. See [what Infraveil can access](https://infraveil.com/transparency) and the [privacy notice](https://infraveil.com/privacy).
