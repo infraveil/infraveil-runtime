@@ -549,7 +549,14 @@ def _signed_post_json(path, payload, timeout=15):
     request_nonce = headers["X-Infraveil-Nonce"]
     resolved_timeout = timeout if isinstance(timeout, tuple) else (HTTP_CONNECT_TIMEOUT, timeout)
     response = HTTP.post(f"{BASE_URL}{path}", headers=headers, data=body, timeout=resolved_timeout)
-    _verify_response_signature(response, request_nonce, path)
+    try:
+        _verify_response_signature(response, request_nonce, path)
+    except RuntimeError as error:
+        # The response is still rejected. Its observed HTTP status can stop a
+        # retry burst, but its contents and retry headers have no authority.
+        if path == "/launcher/agent/fetch" and response.status_code == 429:
+            error.unverified_agent_download_429 = True
+        raise
     return response
 
 def _verify_response_signature(response, request_nonce, request_path):
@@ -885,6 +892,12 @@ def _load_runtime_state():
                 for aid, meta in agent_runtime_meta.items():
                     if not isinstance(meta, dict):
                         continue
+                    # A process from the previous launcher is no longer owned.
+                    # The interrupted result above is final for this attempt.
+                    if meta.pop("candidate_command_receipt", None) is not None:
+                        meta.pop("candidate_command_outcome", None)
+                        meta["command_runtime_ready"] = False
+                        changed = True
                     if meta.get("last_payload"):
                         meta["last_payload"] = ""
                         changed = True
@@ -943,6 +956,8 @@ def _request_with_retries(path, payload, timeout=15, attempts=3, backoff=1.25):
         try:
             return _signed_post_json(path, payload, timeout=timeout)
         except Exception as exc:
+            if getattr(exc, "unverified_agent_download_429", False):
+                raise
             last_exc = exc
             if attempt >= attempts - 1:
                 break
@@ -1024,6 +1039,13 @@ def _record_spawn(agent_id, payload, payload_hash, candidate_version="", persist
     meta["candidate_contract_hash"] = payload_hash or ""
     meta["candidate_version"] = candidate_version or LAUNCHER_VERSION
     meta["candidate_started_at"] = time.time()
+    # A rejected first installation may have no command receipt to consume its
+    # outcome. Never carry that failure (or a previous success) to a new PID.
+    meta.pop("candidate_command_outcome", None)
+    meta.pop("command_prior_heartbeat_at", None)
+    meta.pop("command_confirmation_deadline", None)
+    meta.pop("failed_start_target", None)
+    meta["command_runtime_ready"] = False
     meta["candidate_health_ok"] = False
     meta["candidate_health_observed_at"] = 0.0
     meta["suspended_until"] = 0.0
@@ -1161,6 +1183,7 @@ def _rollback_candidate(agent_id, name):
 def _reject_agent_candidate(agent_id, name, reason):
     meta = _runtime_meta(agent_id)
     failed_version = str(meta.get("candidate_version") or "")
+    failed_contract = str(meta.get("candidate_contract_hash") or "")
     if not kill_agent(agent_id, name, reason=reason, wait_for_ports=True):
         _append_local_audit("agent_candidate_containment_failed", agent_id=agent_id, reason=reason)
         return False
@@ -1171,13 +1194,23 @@ def _reject_agent_candidate(agent_id, name, reason):
         for key in ("candidate_payload_hash", "candidate_contract_hash", "candidate_version", "candidate_started_at", "candidate_health_ok", "candidate_health_observed_at"):
             meta.pop(key, None)
         meta["blocked_runtime_version"] = failed_version
+        # A full failed health window can exceed the rolling crash budget.
+        # Holding the exact package and version avoids a fresh automatic
+        # installation on every sync. Ordinary early exits retain their budget.
+        if reason == "candidate-health-failed" and failed_version and failed_contract:
+            meta["failed_start_target"] = {"contract": failed_contract, "version": failed_version}
+            log_agent("START HELD", agent_id, name, "No verified recovery copy. Correct the startup problem, then restart this workload or publish a new release.", level="WARN")
         _record_crash(agent_id)
     receipt = meta.get("candidate_command_receipt")
     if isinstance(receipt, dict):
-        _queue_command_result(receipt, "agent", agent_id, str(receipt.get("command") or "restart"), "failed",
-                              "Candidate failed verification; previous verified cache restored" if recovered else "Candidate failed verification; no previous runtime could be restored")
+        error = ("Candidate failed verification; previous verified cache restored" if recovered
+                 else "Candidate failed verification; no previous runtime could be restored")
+        if not recovered and meta.get("failed_start_target"):
+            error += ". Automatic startup paused. Correct the cause and restart this workload."
+        _queue_command_result(receipt, "agent", agent_id, str(receipt.get("command") or "restart"), "failed", error)
         meta.pop("candidate_command_receipt", None)
         meta.pop("candidate_command_outcome", None)
+        meta.pop("command_confirmation_deadline", None)
     _persist_runtime_state()
     return recovered
 
@@ -1188,20 +1221,37 @@ def _promote_healthy_candidates():
         proc = agents.get(agent_id)
         meta = _runtime_meta(agent_id)
         receipt = meta.get("candidate_command_receipt")
-        if isinstance(receipt, dict) and meta.get("candidate_command_outcome") and (meta.get("candidate_command_outcome") == "failed" or meta.get("command_runtime_ready") is True):
-            outcome = str(meta.get("candidate_command_outcome"))
+        outcome = meta.get("candidate_command_outcome")
+        exited = proc is None or proc.poll() is not None
+        deadline = meta.get("command_confirmation_deadline")
+        expired = type(deadline) in (float, int) and now > deadline
+        if isinstance(receipt, dict) and (expired or outcome == "failed" or
+                (outcome == "succeeded" and (exited or meta.get("command_runtime_ready") is True))):
+            error = ""
+            if expired:
+                # The launcher candidate may already be promoted while the
+                # application failed its independent stability check. Expire
+                # this exact wait only. Leave the running agent and cache alone.
+                outcome = "failed"
+                error = "The command expired before application readiness was confirmed. Check the current release and service health."
+            elif outcome == "failed":
+                error = "Candidate failed verification; recovery to the previous cache was attempted"
+            elif exited:
+                outcome = "failed"
+                error = "Replacement agent exited before application readiness was confirmed"
             try:
-                _queue_command_result(receipt, "agent", agent_id, str(receipt.get("command") or "restart"), outcome,
-                                      "Candidate failed verification; recovery to the previous cache was attempted" if outcome == "failed" else "")
+                _queue_command_result(receipt, "agent", agent_id, str(receipt.get("command") or "restart"), outcome, error)
                 meta.pop("candidate_command_receipt", None)
                 meta.pop("candidate_command_outcome", None)
+                meta.pop("command_confirmation_deadline", None)
+                meta.pop("command_prior_heartbeat_at", None)
                 _persist_runtime_state()
             except Exception as exc:
                 _append_local_audit("candidate_command_result_deferred", agent_id=agent_id, error=str(exc)[:200])
         started = float(meta.get("candidate_started_at", 0) or 0)
         if not (meta.get("candidate_version") and started):
             continue
-        if proc is None or proc.poll() is not None:
+        if exited:
             _reject_agent_candidate(agent_id, agent_names.get(agent_id, agent_id), "candidate-exited")
             continue
         observed_at = float(meta.get("candidate_health_observed_at", 0) or 0)
@@ -1485,7 +1535,7 @@ class _Progress:
             done = self.counts[k]
             lines.append("   " + c(ANSI_GREY) + f"{label:<8}" + c(ANSI_RESET) + " " + self._bar(done) + c(ANSI_GREY) + f"  {done:>4}/{self.total}" + c(ANSI_RESET))
         elapsed = time.time() - self._t0
-        tail = "   " + c("\x1b[92m") + f"{self.counts['start']} online" + c(ANSI_RESET)
+        tail = "   " + f"{self.counts['start']} agents started"
         if self.failed:
             tail += c(ANSI_GREY) + "  -  " + c("\x1b[91m") + f"{self.failed} failed" + c(ANSI_RESET)
         tail += c(ANSI_GREY) + f"  -  {elapsed:.0f}s" + c(ANSI_RESET)
@@ -1537,10 +1587,10 @@ class _Progress:
                 self._draw()
             except Exception:
                 pass
-        msg = f"{online}/{total} workloads online in {elapsed:.0f}s"
+        msg = f"{online}/{total} agents started in {elapsed:.0f}s. Check application readiness in Workloads."
         if failed:
             msg += f"  ({failed} failed)"
-        log(msg, level="OK" if not failed else "WARN")
+        log(msg, level="INFO" if not failed else "WARN")
 
 _progress = _Progress()
 
@@ -1570,7 +1620,7 @@ def _save_onboarding(answers):
         answers["onboarded_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         _atomic_write_text(ONBOARD_PATH, json.dumps(answers, indent=2, sort_keys=True))
     except Exception:
-        pass
+        log("Could not save launcher preferences. Check the private folder permissions before the next start.", level="WARN")
 
 def _ask_yes_no(question, default=True):
     suffix = " [Y/n] " if default else " [y/N] "
@@ -1596,6 +1646,16 @@ def _node_install_hint():
     if s == "darwin":
         return "brew install node   (or download: https://nodejs.org/en/download)"
     return "sudo apt-get install -y nodejs npm   (Debian/Ubuntu), or use nvm (https://github.com/nvm-sh/nvm)"
+
+_node_setup_notice_shown = False
+
+def _explain_missing_node():
+    global _node_setup_notice_shown
+    if _node_setup_notice_shown:
+        return
+    _node_setup_notice_shown = True
+    log("Node.js is missing from PATH. Workloads that require it cannot start. Install Node.js LTS, check the service PATH and restart the affected workloads.", level="WARN")
+    log("Install it with:  " + _node_install_hint(), level="INFO")
 
 def _shell_single_quote(value):
     return "'" + str(value).replace("'", "'\"'\"'") + "'"
@@ -1942,7 +2002,7 @@ def _register_boot_service(python_cmd, script_path):
 def run_onboarding():
     print("", flush=True)
     print("  " + c(ANSI_WHITE) + "Welcome to Infraveil." + c(ANSI_RESET), flush=True)
-    print("  " + c(ANSI_GREY) + "A quick one-time setup. Your choices are saved, so every run after this is silent and unattended." + c(ANSI_RESET), flush=True)
+    print("  " + c(ANSI_GREY) + "Choose how the launcher should start on this server." + c(ANSI_RESET), flush=True)
     print("", flush=True)
     a = {}
     if os.environ.get("INFRAVEIL_TRUST_CONSOLE_RUNTIME") == "1":
@@ -1954,12 +2014,10 @@ def run_onboarding():
         a["install_deps"] = False
     if not shutil.which("node"):
         print("", flush=True)
-        log("Node.js isn't installed - Node-based services will be skipped until it is.", level="WARN")
-        log("Install it with:  " + _node_install_hint(), level="INFO")
-    a["service"] = _ask_yes_no("Start Infraveil automatically on boot, so it keeps running unattended for the long haul?", True)
+        _explain_missing_node()
+    a["service"] = _ask_yes_no("Start the Infraveil launcher automatically when this server boots?", True)
     a["service_registered"] = False
     print("", flush=True)
-    log("Setup saved - this won't ask again. Welcome aboard.", level="OK")
     return a
 
 def ensure_venv():
@@ -2137,33 +2195,54 @@ def _agent_log_tail(agent_id, max_lines=8):
         return []
 
 def get_agent_bootstrap_logpath(agent_id):
-    return os.path.join(_DATA_DIR, f"agent_bootstrap_{str(agent_id)}.log")
+    slug = str(agent_id or "agent").replace("/", "_").replace("\\", "_")
+    return os.path.join(_DATA_DIR, f"agent_bootstrap_{slug}.log")
 
-_node_skip_checked = set()
 _node_skipped_agents = set()
-_node_skip_announced = 0
+
+def _bootstrap_log_cursor(agent_id):
+    try:
+        info = os.stat(get_agent_bootstrap_logpath(agent_id))
+        return info.st_ino, info.st_size
+    except OSError:
+        return None, 0
 
 def _surface_node_skips(agent_id, name):
-    if agent_id in _node_skip_checked:
+    # The first boot lines can arrive before service startup. Follow only this
+    # process's new output, with bounded reads and one notice per start.
+    proc = agents.get(agent_id)
+    cursor = getattr(proc, "_iv_boot_cursor", None)
+    if cursor is None:
+        return
+    inode, offset = cursor
+    current, size = _bootstrap_log_cursor(agent_id)
+    if current is None or (inode == current and size == offset):
         return
     try:
-        with open(get_agent_bootstrap_logpath(agent_id), "r", encoding="utf-8", errors="replace") as f:
-            text = f.read()
-    except Exception:
+        with open(get_agent_bootstrap_logpath(agent_id), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if inode == info.st_ino and info.st_size >= offset:
+                stream.seek(offset)
+            block = stream.read(65536)
+            # The agent's boot writer also uses a literal escaped newline.
+            # Keep a partial record for the next sync, with bounded progress.
+            split = max(block.rfind(b"\n") + 1, block.rfind(b"\\n") + 2 if b"\\n" in block else 0)
+            if not split and len(block) == 65536:
+                split = len(block)
+            proc._iv_boot_cursor = (info.st_ino, stream.tell() - len(block) + split)
+    except OSError:
         return
-    if not text.strip():
-        return
-    _node_skip_checked.add(agent_id)
-    if "Node.js is not installed" in text or "Node.js is not available" in text:
+    records = block[:split].replace(b"\\n", b"\n")
+    if re.search(rb"(?m)^(?:[0-9T:.Z+-]+ )?\[(?:ERROR|INFO)\] (?:Skipping service|Service) \[[^\r\n]+?\](?:: | needs )Node\.js(?: is missing from the service PATH| is not installed| is not available|, which is not installed)", records):
+        proc._iv_boot_cursor = None
         _node_skipped_agents.add(agent_id)
 
 def _emit_node_skip_summary():
-    global _node_skip_announced
     n = len(_node_skipped_agents)
-    if n <= _node_skip_announced:
+    if not n:
         return
-    _node_skip_announced = n
-    log(f"Node.js not installed on this host - {n} stack{'s' if n != 1 else ''} skipped a Node service (their Python services still run). Install to enable them:  " + _node_install_hint(), level="WARN")
+    _node_skipped_agents.clear()
+    log(f"{n} workload{'s' if n != 1 else ''} could not start a Node service. Check the service PATH, install Node.js if needed, then restart the affected workloads. " + _node_install_hint(), level="WARN")
 
 _launcher_orphan_ports = LauncherOrphanProcessPorts(
     data_directory=lambda: _DATA_DIR,
@@ -2406,7 +2485,9 @@ def spawn_agent(agent_id, payload, name="unnamed", payload_hash=None, candidate_
         )
     else:
         popen_kwargs["start_new_session"] = True
+    boot_cursor = _bootstrap_log_cursor(agent_id)
     proc = subprocess.Popen([python_cmd, "-u", filepath], **popen_kwargs)
+    proc._iv_boot_cursor = boot_cursor
     if os.name == "nt":
         try:
             agent_job_handles[agent_id] = _create_windows_kill_job(proc)
@@ -2455,7 +2536,7 @@ def spawn_agent(agent_id, payload, name="unnamed", payload_hash=None, candidate_
     if _progress.active:
         _progress.tick("start")
     else:
-        log_agent("NODE STARTED", agent_id, name, f"pid:{proc.pid}  {hash_str}", level="OK")
+        log_agent("AGENT STARTED", agent_id, name, f"pid:{proc.pid}  {hash_str}", level="INFO")
 
 def wait_for_ports_to_release(ports, timeout=2.0):
     if not ports:
@@ -2706,9 +2787,12 @@ def kill_agents_concurrently(items):
         return sum(1 for stopped in executor.map(_stop, items) if stopped)
 
 def fetch_agent(agent_id, name="unnamed"):
-    failed_at = float(_runtime_meta(agent_id).get("last_fetch_failure_at", 0) or 0)
-    if failed_at and time.time() - failed_at < AGENT_FETCH_RETRY_DELAY_SECONDS:
+    meta = _runtime_meta(agent_id)
+    failed_at = float(meta.get("last_fetch_failure_at", 0) or 0)
+    if time.time() < max(failed_at + AGENT_FETCH_RETRY_DELAY_SECONDS, meta.get("fetch_retry_at", 0)):
         return None
+    meta.pop("fetch_status", None)
+    meta.pop("fetch_retry_at", None)
     if not _progress.active:
         log_agent("FETCHING", agent_id, name, "requesting encrypted payload...", level="INFO")
     try:
@@ -2745,11 +2829,14 @@ def fetch_agent(agent_id, name="unnamed"):
             _append_local_audit("agent_payload_fetched", agent_id=agent_id, name=name, status=200)
             return r.content.decode("utf-8")
         else:
+            _record_fetch_status(agent_id, r)
             _runtime_meta(agent_id)["last_fetch_failure_at"] = time.time()
             _persist_runtime_state()
             log_agent("FETCH FAILED", agent_id, name, f"http:{r.status_code}", level="ERR")
             _append_local_audit("agent_payload_fetch_failed", agent_id=agent_id, name=name, status=r.status_code)
     except Exception as e:
+        if getattr(e, "unverified_agent_download_429", False):
+            _unverified_downloads.add(agent_id)
         _runtime_meta(agent_id)["last_fetch_failure_at"] = time.time()
         _persist_runtime_state()
         log_agent("FETCH ERROR", agent_id, name, str(e)[:60], level="ERR")
@@ -2809,11 +2896,23 @@ def _self_update(new_version):
         log(f"AUTO-UPDATE: launcher self-update to v{new_version} failed; staying on v{LAUNCHER_VERSION}: {str(e)[:80]}", level="WARN")
         return False
 
+def _record_fetch_status(agent_id, response):
+    meta = _runtime_meta(agent_id)
+    meta["fetch_status"] = response.status_code
+    if response.status_code == 429:
+        value = str(response.headers.get("Retry-After", "")).strip()
+        delay = int(value) if re.fullmatch(r"[0-9]{1,6}", value) else 0
+        meta["fetch_retry_at"] = time.time() + max(delay, AGENT_FETCH_RETRY_DELAY_SECONDS)
+
 def _fetch_payload_raw(agent_id, name="unnamed"):
+    meta = _runtime_meta(agent_id)
+    meta.pop("fetch_status", None)
+    meta.pop("fetch_retry_at", None)
     if not _progress.active:
         log_agent("FETCHING", agent_id, name, "requesting encrypted payload...", level="INFO")
     r = _request_with_retries("/launcher/agent/fetch", {"client_id": CLIENT_ID, "agent_id": agent_id, "launcher_host_id": LAUNCHER_HOST_ID}, timeout=30, attempts=3)
     if r.status_code != 200:
+        _record_fetch_status(agent_id, r)
         raise RuntimeError("http:%s" % r.status_code)
     _progress.tick("fetch")
     agent_hash = hashlib.sha256(r.content or b"").hexdigest()
@@ -2830,8 +2929,11 @@ def _fetch_payload_raw(agent_id, name="unnamed"):
     return r.content.decode("utf-8")
 
 _prefetch_cache = {}
+# Diagnostic only for the current sync. Never store unsigned response data
+# or schedule a retry from a header that failed verification.
+_unverified_downloads = set()
 
-def _prefetch_payloads(items):
+def _prefetch_payloads(items, concurrency=4):
     if len(items) < 2:
         return
     import concurrent.futures as _cf
@@ -2841,11 +2943,22 @@ def _prefetch_payloads(items):
             _prefetch_cache[aid] = _fetch_payload_raw(aid, nm)
         except Exception as exc:
             _prefetch_cache[aid] = None
+            if getattr(exc, "unverified_agent_download_429", False):
+                _unverified_downloads.add(aid)
             _runtime_meta(aid)["last_fetch_failure_at"] = time.time()
             log_agent("FETCH FAILED", aid, nm, str(exc)[:100], level="ERR")
             _append_local_audit("agent_payload_fetch_failed", agent_id=aid, name=nm, error=str(exc)[:200])
-    with _cf.ThreadPoolExecutor(max_workers=min(12, len(items))) as ex:
-        list(ex.map(_one, items))
+    # Keep parallel verification, but avoid a simultaneous burst at the edge.
+    # Never replay a rejected download within the same command.
+    budget = max(1, min(4, concurrency)) if type(concurrency) is int else 1
+    with _cf.ThreadPoolExecutor(max_workers=min(budget, len(items))) as ex:
+        futures = []
+        for item in items:
+            if futures:
+                time.sleep(0.25)
+            futures.append(ex.submit(_one, item))
+        for future in futures:
+            future.result()
 
 def _consume_prefetched(agent_id, name):
     payload = _prefetch_cache.pop(agent_id, None)
@@ -3000,6 +3113,8 @@ def _launcher_status_payload():
         disk = psutil.disk_usage(os.path.dirname(os.path.realpath(__file__))).percent
     except Exception:
         cpu = memory = disk = 0
+    held = {aid: dict(meta["failed_start_target"]) for aid, meta in list(agent_runtime_meta.items())
+            if aid not in running and isinstance(meta, dict) and isinstance(meta.get("failed_start_target"), dict)}
     return {
         "launcher_version": LAUNCHER_VERSION,
         **RUNTIME_DEPENDENCY_STATUS,
@@ -3018,6 +3133,7 @@ def _launcher_status_payload():
         "sync_failure_count": sync_failure_count,
         "agent_count": len(agents),
         "running_agents": running,
+        **({"failed_start_targets": held} if held else {}),
         "cached_agents": list(agent_runtime_meta.keys()),
         "capacity_diagnostic": last_capacity_diagnostic,
         "cpu": cpu,
@@ -3325,6 +3441,9 @@ def sync():
         agent_id: dict(ack)
         for agent_id, ack in _pending_agent_cache_purge_acks.items()
     }
+    # Promotion and deadline handling can finish an accepted command. Snapshot
+    # afterwards so the next signed exchange carries the actual terminal result.
+    launcher_status = _launcher_status_payload()
     sent_command_results = [
         dict(result)
         for result in list(_pending_command_results.values())[:COMMAND_RESULT_BATCH_LIMIT]
@@ -3333,7 +3452,7 @@ def sync():
         "client_id": CLIENT_ID,
         "launcher_host_id": LAUNCHER_HOST_ID,
         "command_protocol_version": 2,
-        "launcher_status": _launcher_status_payload(),
+        "launcher_status": launcher_status,
     }
     protected_report = _pw_report(CLIENT_ID, LAUNCHER_HOST_ID)
     if protected_report is not None:
@@ -3364,6 +3483,11 @@ def sync():
         data = r.json()
         if not isinstance(data, dict):
             raise RuntimeError("Sync response is not a JSON object")
+        received_at = time.time()
+        # Signature verification binds this server timestamp to the response.
+        # Translate the receipt deadline once, without assuming synchronized
+        # host clocks. Legacy receipts use the existing 300-second command TTL.
+        signed_at = float(getattr(r, "headers", {}).get("X-Infraveil-Response-Timestamp") or received_at)
         try:
             _command_delivery_protocol = int(data.get("command_protocol_version", 1) or 1)
         except (TypeError, ValueError):
@@ -3482,9 +3606,49 @@ def sync():
     server_agents = data.get("agents", {})
     changed = False
 
+    # A stop, diagnostic or replacement can supersede a restart without
+    # replacing its PID. Neither an absent row in the recent-history window
+    # nor an unrelated receipt constitutes cancellation.
+    recent = {row.get("command_id"): row for row in data.get("command_receipts") or []
+              if isinstance(row, dict) and isinstance(row.get("command_id"), str)}
+    for aid, runtime in list(agent_runtime_meta.items()):
+        waiting = runtime.get("candidate_command_receipt")
+        cid = _command_receipt_id(waiting)
+        if not cid or not _command_result_pending(waiting):
+            continue
+        plan = server_agents.get(aid) or {}
+        current = plan.get("current_command_receipt") or {}
+        previous = recent.get(cid) or {}
+        def matches_target(row):
+            return (isinstance(row, dict) and row.get("target_type", "agent") == "agent"
+                    and row.get("target_id", aid) == aid and row.get("agent_id", aid) == aid
+                    and row.get("launcher_host_id", LAUNCHER_HOST_ID) == LAUNCHER_HOST_ID)
+        closed = (matches_target(previous) and previous.get("command") == waiting.get("command")
+                  and previous.get("status") in {"failed", "cancelled", "completed"})
+        superseded = (matches_target(current) and _command_receipt_id(current)
+                      and _command_receipt_id(current) != cid)
+        interrupted = (aid not in server_agents or plan.get("locked") or plan.get("desired_stopped")
+                       or plan.get("command") == "stop" or plan.get("cache_purge_requested"))
+        if not (closed or superseded or interrupted):
+            continue
+        if _pending_command_results[cid].get("state") == "accepted":
+            reason = ("The original command closed before local application readiness was confirmed." if closed
+                      else "A newer command superseded this attempt before application readiness was confirmed." if superseded
+                      else "The target changed or stopped before application readiness was confirmed.")
+            _queue_command_result(waiting, "agent", aid, waiting.get("command") or "restart", "failed", reason)
+        runtime.pop("candidate_command_receipt", None)
+        runtime.pop("candidate_command_outcome", None)
+        runtime.pop("command_confirmation_deadline", None)
+        runtime.pop("command_prior_heartbeat_at", None)
+        runtime["command_runtime_ready"] = False
+        _persist_runtime_state()
+        changed = True
+
     ordered = _ordered_agent_items(server_agents)
     _prefetch_cache.clear()
+    _unverified_downloads.clear()
     _need_fetch = []
+    held_starts = set()
     _stop_targets = []
     _skipped_stopped = 0
     _desired_stopped = []
@@ -3505,16 +3669,25 @@ def sync():
         _p = agents.get(_aid)
         _cmd = _meta.get("command", "maintain")
         _receipt = _meta.get("current_command_receipt")
+        if _cmd == "doctor":
+            continue
         if _cmd in ("restart", "update") and (
             _command_result_seen(_receipt)
             or (_command_requires_receipt(_cmd) and not _command_receipt_id(_receipt))
         ):
             continue
         _runtime = _runtime_meta(_aid)
+        held = _runtime.get("failed_start_target")
+        if (held and held == {"contract": _meta.get("payload_hash"),
+                             "version": _meta.get("desired_runtime_version") or LAUNCHER_VERSION}
+                and (_cmd not in ("restart", "update") or
+                     (isinstance(_receipt, dict) and _receipt.get("issued_by") in {"starter-setup","demo-placement","runtime-rollout"}))):
+            held_starts.add(_aid)
+            continue
         if not _can_attempt_start(_aid)[0] and (_p is None or _p.poll() is not None):
             continue
         _failed_at = float(_runtime.get("last_fetch_failure_at", 0) or 0)
-        if _failed_at and time.time() - _failed_at < AGENT_FETCH_RETRY_DELAY_SECONDS:
+        if time.time() < max(_failed_at + AGENT_FETCH_RETRY_DELAY_SECONDS, _runtime.get("fetch_retry_at", 0)):
             continue
         if _meta.get("command") in ("restart", "update") or _p is None or _p.poll() is not None:
             _need_fetch.append((_aid, _meta.get("name", "unnamed")))
@@ -3524,9 +3697,15 @@ def sync():
     last_stopped_notice_signature = _stopped_signature
     if kill_agents_concurrently(_stop_targets):
         changed = True
+    # Bound deliberate pacing to 2.75 seconds per sync. Re-read assignments,
+    # command identities and revocations before each subsequent slice.
+    deferred_starts = {aid for aid, _ in _need_fetch[12:]}
+    if deferred_starts:
+        changed = True
+        _need_fetch = _need_fetch[:12]
     if len(_need_fetch) >= 4:
         _progress.begin(len(_need_fetch))
-    _prefetch_payloads(_need_fetch)
+    _prefetch_payloads(_need_fetch, data.get("agent_fetch_concurrency", 4))
 
     for agent_id, meta in ordered:
         cmd = meta.get("command", "maintain")
@@ -3539,22 +3718,35 @@ def sync():
         candidate_version = str(runtime.get("candidate_version") or "")
         reported_runtime_version = str(meta.get("runtime_agent_version") or "")
         proc = agents.get(agent_id)
-        runtime["command_runtime_ready"] = (
-            meta.get("runtime_payload_promoted") is True
-            and meta.get("runtime_healthy") is True
-            and str(meta.get("runtime_payload_hash") or "") == str(runtime.get("last_payload_hash") or runtime.get("candidate_contract_hash") or "")
-            and reported_runtime_version == str(runtime.get("active_runtime_version") or candidate_version)
-            and proc is not None
+        # Compare server timestamps with server timestamps only. Even a reused
+        # PID and identical release cannot turn the old report into this retry.
+        attempt = _command_receipt_id(runtime.get("candidate_command_receipt"))
+        heartbeat_at = float(meta.get("runtime_heartbeat_at", 0) or 0)
+        waiting = runtime.get("candidate_command_receipt") or {}
+        current_process = (
+            proc is not None and proc.poll() is None
             and int(meta.get("runtime_agent_pid", 0) or 0) == int(getattr(proc, "pid", -1))
+            and heartbeat_at > float(runtime.get("command_prior_heartbeat_at", 0) or 0)
+            and (not attempt or meta.get("runtime_attempt_id", attempt) == attempt)
+        )
+        runtime["command_runtime_ready"] = (
+            current_process
+            and bool(runtime.get("candidate_contract_hash") or runtime.get("last_payload_hash"))
+            and str(meta.get("runtime_payload_hash") or "") == str(runtime.get("candidate_contract_hash") or runtime.get("last_payload_hash"))
+            and reported_runtime_version == str(candidate_version or runtime.get("active_runtime_version"))
+            and heartbeat_at > float(waiting.get("issued_at") or 0)
+            and (not waiting.get("expires_at") or heartbeat_at <= float(waiting["expires_at"]))
+            and (not waiting.get("expected_payload_hash") or waiting["expected_payload_hash"] == meta.get("runtime_payload_hash"))
+            and (not waiting.get("expected_runtime_version") or waiting["expected_runtime_version"] == reported_runtime_version)
+            and meta.get("runtime_payload_promoted") is True
+            and meta.get("runtime_healthy") is True
         )
         if candidate_version:
             runtime["candidate_health_ok"] = (
-                reported_runtime_version == candidate_version
+                current_process
+                and reported_runtime_version == candidate_version
                 and meta.get("runtime_healthy") is True
                 and str(meta.get("runtime_payload_hash") or "") == str(runtime.get("candidate_contract_hash") or "")
-                and proc is not None
-                and int(meta.get("runtime_agent_pid", 0) or 0) == int(getattr(proc, "pid", -1))
-                and float(meta.get("runtime_heartbeat_at", 0) or 0) > 0
             )
             runtime["candidate_health_observed_at"] = time.time()
 
@@ -3599,6 +3791,12 @@ def sync():
                     if cmd == "stop":
                         _queue_command_result(command_receipt, "agent", agent_id, cmd, "failed", "Agent process containment could not be verified")
                     continue
+            # A deliberate stop is not a failed candidate. Disarm its
+            # verification window so the next sync cannot roll it back into
+            # a running process after the stop has already succeeded.
+            for key in ("candidate_payload_hash", "candidate_contract_hash", "candidate_version",
+                        "candidate_started_at", "candidate_health_ok", "candidate_health_observed_at"):
+                runtime.pop(key, None)
             _clear_runtime_meta(agent_id)
             if cmd == "stop":
                 _queue_command_result(command_receipt, "agent", agent_id, cmd, "succeeded")
@@ -3636,16 +3834,39 @@ def sync():
                 changed = bool(kill_agent(agent_id, name=name, reason="no-payload")) or changed
             continue
 
+        if agent_id in deferred_starts:
+            continue
+        if agent_id in held_starts:
+            if cmd in ("restart", "update") and _begin_command_result(command_receipt, "agent", agent_id, cmd):
+                _queue_command_result(command_receipt, "agent", agent_id, cmd, "failed",
+                                      "Automatic startup paused after failed verification. Correct the cause and restart this workload.")
+            continue
         allowed, wait_seconds, suspend_reason = _can_attempt_start(agent_id)
         if not allowed and (proc is None or proc.poll() is not None):
             log_agent("SUSPENDED", agent_id, name, f"{suspend_reason}  retry_in:{wait_seconds}s", level="WARN")
             continue
 
         if cmd in ("restart", "update"):
+            # A new command can race the previous failure's acknowledgement.
+            # Leave it queued and reconcile the target again after backoff.
+            failed_at = float(runtime.get("last_fetch_failure_at", 0) or 0)
+            if (agent_id not in _prefetch_cache and failed_at
+                    and time.time() < max(failed_at + AGENT_FETCH_RETRY_DELAY_SECONDS, runtime.get("fetch_retry_at", 0))):
+                continue
             if not _begin_command_result(command_receipt, "agent", agent_id, cmd):
                 continue
             _apply_rollout_delay(meta, agent_id, name)
             payload = _agent_payload_for_start(agent_id, name)
+            failure = "Requested runtime was unavailable"
+            retry_at = 0
+            if not payload and agent_id in _unverified_downloads:
+                retry_at = int(runtime["last_fetch_failure_at"] + AGENT_FETCH_RETRY_DELAY_SECONDS) + 1
+                failure = "Unverified HTTP 429 on download. Response rejected."
+            elif not payload and runtime.get("fetch_status") == 429:
+                retry_at = int(max(runtime["fetch_retry_at"], runtime["last_fetch_failure_at"] + AGENT_FETCH_RETRY_DELAY_SECONDS)) + 1
+                failure = "Download rate limited (HTTP 429)."
+            if retry_at:
+                failure += " Retry this workload no earlier than " + time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(retry_at))
             if payload:
                 if not kill_agent(agent_id, name=name, reason="restart-cmd", wait_for_ports=True):
                     _queue_command_result(command_receipt, "agent", agent_id, cmd, "failed", "Existing agent process could not be stopped")
@@ -3660,17 +3881,28 @@ def sync():
                     changed = True
                     if _command_receipt_id(command_receipt):
                         runtime["candidate_command_receipt"] = dict(command_receipt)
+                        runtime["command_prior_heartbeat_at"] = heartbeat_at
+                        expiry = float(command_receipt.get("expires_at") or 0)
+                        runtime["command_confirmation_deadline"] = received_at + (expiry - signed_at if expiry > 0 else 300)
                         _persist_runtime_state()
                 except Exception as exc:
                     _record_crash(agent_id)
                     _queue_command_result(command_receipt, "agent", agent_id, cmd, "failed", str(exc))
             elif proc is not None and proc.poll() is None:
-                _queue_command_result(command_receipt, "agent", agent_id, cmd, "failed", "Requested runtime was unavailable; existing runtime kept running")
+                _queue_command_result(command_receipt, "agent", agent_id, cmd, "failed", failure + "; existing runtime kept running")
             elif _spawn_from_cached_payload(agent_id, name):
                 changed = True
-                _queue_command_result(command_receipt, "agent", agent_id, cmd, "failed", "Requested runtime was unavailable; previous verified cache restored for continuity")
+                _queue_command_result(command_receipt, "agent", agent_id, cmd, "failed", failure + "; previous verified cache restored for continuity")
             else:
-                _queue_command_result(command_receipt, "agent", agent_id, cmd, "failed", "No verified agent payload was available")
+                _queue_command_result(command_receipt, "agent", agent_id, cmd, "failed", failure + ". No verified agent payload was available")
+            if retry_at:
+                # The terminal text is already durable. Carry structured timing
+                # too so clients need not parse a localized error to block retry.
+                result = _pending_command_results.get(_command_receipt_id(command_receipt))
+                if result and result.get("state") == "failed":
+                    result["retry_at"] = retry_at
+                    if not _persist_runtime_state():
+                        _append_local_audit("download_retry_time_pending", agent_id=agent_id)
 
         elif proc is None or proc.poll() is not None:
             if proc is not None:
@@ -3748,18 +3980,32 @@ def perform_launcher_shutdown(reason="signal-shutdown", message=None, command_re
     cleanup_agent_artifacts()
     if command_receipt:
         _queue_command_result(command_receipt, "launcher", LAUNCHER_HOST_ID, command, "succeeded")
+    stop_id = _command_receipt_id(command_receipt)
+    # This is the last exchange before exit. Put the stop first, even if a full
+    # batch of older results is still queued. Never infer delivery from exit.
+    results = sorted(_pending_command_results.values(), key=lambda row: row.get("command_id") != stop_id)
+    sent = [dict(row) for row in results[:COMMAND_RESULT_BATCH_LIMIT]]
     offline_payload = {
         "client_id": CLIENT_ID,
         "launcher_host_id": LAUNCHER_HOST_ID,
         "reason": reason,
         "command_protocol_version": 2,
-        "command_results": [dict(result) for result in _pending_command_results.values()],
+        "command_results": sent,
     }
     try:
-        _request_with_retries("/launcher/offline", offline_payload, timeout=4, attempts=2)
-    except Exception as exc:
-        if command_receipt:
-            log(f"Could not confirm shutdown acknowledgement: {exc}; it will remain pending for timeout review.", level="WARN")
+        response = _request_with_retries("/launcher/offline", offline_payload, timeout=4, attempts=2)
+        data = response.json() if response.status_code == 200 else None
+        if (isinstance(data, dict) and data.get("ok") is True and data.get("command_protocol_version") == 2
+                and isinstance(data.get("accepted_command_result_ids"), list)):
+            _clear_delivered_command_results(sent, data["accepted_command_result_ids"])
+        if stop_id and stop_id not in _pending_command_results and stop_id in _completed_command_results:
+            _append_local_audit("shutdown_result_acknowledged", command_id=stop_id)
+            log("The control plane acknowledged the shutdown result.", level="INFO")
+        elif stop_id:
+            log("Shutdown result not acknowledged. The local result remains pending.", level="WARN")
+    except Exception:
+        if stop_id:
+            log("Could not confirm delivery and local recording of the shutdown result. Check its receipt separately.", level="WARN")
     release_singleton_lock()
     os._exit(0)
 
@@ -3836,13 +4082,12 @@ if __name__ == "__main__":
     print(f"  {c(ANSI_GREY)}Endpoint: {BASE_URL}{c(ANSI_RESET)}", flush=True)
     print(f"  \033[94m{'─' * 52}\033[0m", flush=True)
     print("", flush=True)
-    log("Infraveil connection established.", level="OK")
+    log("Starting the launcher. Waiting for the first control-plane sync.", level="INFO")
     log(f"Python {platform.python_version()} detected.", level="OK")
     if shutil.which("node"):
-        log("Node.js detected — Node-based services can run.", level="OK")
+        log("Node.js found in PATH. Check application readiness in Workloads.", level="INFO")
     else:
-        log("Node.js not found — services that need Node will be skipped until it is installed.", level="WARN")
-        log("Install it with:  " + _node_install_hint(), level="WARN")
+        _explain_missing_node()
     _append_local_audit("launcher_started", version=LAUNCHER_VERSION, source_hash=_launcher_source_hash(), host_fingerprint=_host_fingerprint())
     log(f"Control check: {CONTROL_POLL_INTERVAL:.1f}s; full reconciliation: {CHECK_INTERVAL}s.", level="INFO")
     print("", flush=True)

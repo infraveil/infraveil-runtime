@@ -41,74 +41,127 @@ _SENSITIVE_HEADER_KEYS = {
 _SENSITIVE_LOG_KEYS = _SENSITIVE_HEADER_KEYS | {
     "api-key", "apikey", "access-token", "refresh-token", "id-token", "auth-token", "token",
     "nonce", "password", "passwd", "pwd", "client-secret", "api-secret", "secret",
+    "x-infraveil-edge", "x-infraveil-approval", "approval-id", "auth", "access-key",
+    "session", "sessionid", "session-id", "session-key", "identity-session", "totp", "totp-code",
+    "code", "access-code", "email-code", "claim", "incident-claim", "claim-sha256", "ticket",
+    "model-digest", "model-scope", "advice", "cf-turnstile-response", "query", "query-string",
+    "raw-query", "body", "body-preview", "payload", "raw-body", "request-body", "response-body",
+    "content", "form-data", "multipart-data",
 }
+_LOG_JSON = re.compile(r'^\s*(?:\[[\w.:-]{1,120}\]\s*)?(?=\{|\[\s*(?:[\[{"\d\]-]|true|false|null))')
+_LOG_UNAVAILABLE = '[PROCESS_EVENT] {"telemetry_unavailable":true,"message":"Log entry unavailable."}'
+_LOG_URL = re.compile(
+    r"\b[a-z][a-z0-9+.-]{1,31}://(?:\[REDACTED PATH\]|[^\s<>'\"])+", re.I)
+_LOG_STANDALONE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{12,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}|"
+    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b")
 _LOG_SECRET_KEY_PATTERN = (
     r"authorization|proxy[-_ ]authorization|x[-_ ]api[-_ ]key|api[-_ ]?key|apikey|"
     r"x[-_ ]auth[-_ ]token|x[-_ ]session[-_ ]token|x[-_ ]csrf[-_ ]token|"
     r"x[-_ ]amz[-_ ]security[-_ ]token|access[-_ ]token|refresh[-_ ]token|id[-_ ]token|"
-    r"auth[-_ ]token|token|nonce|password|passwd|pwd|client[-_ ]secret|api[-_ ]secret|secret"
+    r"auth[-_ ]token|token|nonce|password|passwd|pwd|client[-_ ]secret|api[-_ ]secret|secret|"
+    r"x[-_ ]infraveil[-_ ](?:edge|approval)|passphrase|signature|credentials?|private[-_ ]key"
 )
 _LOG_QUOTED_SECRET_RE = re.compile(
     rf"(?i)(?P<prefix>(?<![\w-])[\"']?(?:cookie|set[-_ ]cookie|{_LOG_SECRET_KEY_PATTERN})[\"']?\s*[:=]\s*)"
-    rf"(?P<quote>[\"'])(?P<value>.*?)(?P=quote)"
+    r'''(?P<value>"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?)'''
 )
 _LOG_UNQUOTED_SECRET_RE = re.compile(
     rf"(?i)(?P<prefix>(?<![\w-])(?:{_LOG_SECRET_KEY_PATTERN})\s*[:=]\s*)"
     r"(?P<scheme>(?:bearer|basic|digest|token)\s+)?(?P<value>[^\s,;]+)"
 )
-_LOG_COOKIE_HEADER_RE = re.compile(r"(?i)(?P<prefix>\b(?:cookie|set-cookie)\s*:\s*)(?P<value>[^\r\n]+)")
-_LOG_COOKIE_PAIR_RE = re.compile(
-    r"(?i)(?P<prefix>(?:^|[;,]\s*)[^=;,\s]+\s*=\s*)(?P<value>\"[^\"]*\"|'[^']*'|[^;,\s]*)"
+_LOG_HEADER_LINE = re.compile(
+    r"(\b(?:set[-_ ]?)?cookie\s*[:=]\s*|\bauthorization\s*[:=]\s*(?:digest|signature|aws4-hmac-sha256)\s+)[^\r\n]+",
+    re.I,
 )
 _LOG_BARE_AUTH_RE = re.compile(r"(?i)\b(?P<scheme>bearer|basic|digest|token)\s+(?P<value>[A-Za-z0-9._~+/=-]{4,})")
 
+def _redact_log_url(match):
+    try:
+        parsed = urllib.parse.urlsplit(match.group(0))
+        if not parsed.hostname or "\\" in parsed.netloc:
+            return "[REDACTED]"
+        host = parsed.hostname
+        if ":" in host:
+            host = f"[{host}]"
+        if parsed.port is not None:
+            host += f":{parsed.port}"
+        path = parsed.path if parsed.path in ("", "/") else "/[REDACTED PATH]"
+        return f"{parsed.scheme}://{host}{path}"
+    except (UnicodeError, ValueError):
+        return "[REDACTED]"
+
 def _redact_sensitive_text(value):
     text = str(value or "")
+    text = _LOG_URL.sub(_redact_log_url, text)
+    text = _LOG_STANDALONE.sub("[REDACTED]", text)
+    text = re.sub(r"-----BEGIN [^-]*(?:PRIVATE KEY|CREDENTIAL)[^-]*-----.*?(?:-----END [^-]*-----|$)",
+                  "[REDACTED]", text, flags=re.I | re.S)
 
     def redact_quoted(match):
-        return f"{match.group('prefix')}{match.group('quote')}[REDACTED]{match.group('quote')}"
-
-    def redact_cookie_header(match):
-        value_text = _LOG_COOKIE_PAIR_RE.sub(
-            lambda pair: f"{pair.group('prefix')}[REDACTED]",
-            match.group("value"),
-        )
-        return f"{match.group('prefix')}{value_text}"
+        quote = match.group("value")[0]
+        return f"{match.group('prefix')}{quote}[REDACTED]{quote}"
 
     def redact_unquoted(match):
         return f"{match.group('prefix')}{match.group('scheme') or ''}[REDACTED]"
 
     text = _LOG_QUOTED_SECRET_RE.sub(redact_quoted, text)
-    text = _LOG_COOKIE_HEADER_RE.sub(redact_cookie_header, text)
+    text = _LOG_HEADER_LINE.sub(r"\1[REDACTED]", text)
     text = _LOG_UNQUOTED_SECRET_RE.sub(redact_unquoted, text)
     return _LOG_BARE_AUTH_RE.sub(lambda match: f"{match.group('scheme')} [REDACTED]", text)
 
-def _redact_log_value(value, key=""):
-    normalized_key = re.sub(r"[^a-z0-9]+", "-", str(key or "").strip().lower()).strip("-")
-    sensitive_suffixes = ("token", "secret", "password", "passwd", "passphrase", "nonce", "cookie", "credential", "private-key", "encryption-key")
+def _redact_log_value(value, key="", depth=0):
+    if depth > 12:
+        return "[REDACTED]"
+    key = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", str(key or ""))
+    normalized_key = re.sub(r"[^a-z0-9]+", "-", key.strip().lower()).strip("-")
+    sensitive_suffixes = ("token", "secret", "password", "passwd", "passphrase", "nonce", "cookie", "credential",
+                          "credentials", "private-key", "encryption-key", "secret-key", "api-key", "authorization",
+                          "recovery-code", "verification-code", "signature")
     if normalized_key in _SENSITIVE_LOG_KEYS or normalized_key in sensitive_suffixes or any(normalized_key.endswith("-" + suffix) for suffix in sensitive_suffixes):
         return "[REDACTED]"
+    if normalized_key in {"headers", "request-headers", "response-headers"} and not isinstance(value, dict):
+        return "[REDACTED]"
     if isinstance(value, dict):
-        return {item_key: _redact_log_value(item_value, item_key) for item_key, item_value in value.items()}
+        return {_redact_sensitive_text(item_key): _redact_log_value(item_value, item_key, depth + 1)
+                for item_key, item_value in value.items()}
     if isinstance(value, list):
-        return [_redact_log_value(item) for item in value]
+        return [_redact_log_value(item, depth=depth + 1) for item in value]
     if isinstance(value, tuple):
-        return tuple(_redact_log_value(item) for item in value)
+        return tuple(_redact_log_value(item, depth=depth + 1) for item in value)
     if isinstance(value, str):
+        if normalized_key in {"url", "uri", "referer", "referrer"}:
+            match = _LOG_URL.fullmatch(value)
+            return _redact_log_url(match) if match else "[REDACTED]"
+        if normalized_key in {"path", "route", "request-path"}:
+            return "[REDACTED]"
+        # Decode embedded logger JSON before touching any escape sequences.
+        prefix = _LOG_JSON.match(value)
+        if prefix:
+            if len(value) > 65536:
+                return "[REDACTED]"
+            try:
+                child = _redact_log_value(json.loads(value[prefix.end():]), depth=depth + 1)
+                return _redact_sensitive_text(prefix.group()) + json.dumps(child, separators=(",", ":"), allow_nan=False)
+            except (ValueError, RecursionError, OverflowError):
+                return "[REDACTED]"
         return _redact_sensitive_text(value)
     return value
 
 def _redact_runtime_log_message(message):
     text = str(message or "")
-    prefix = "[PROCESS_EVENT] "
+    prefix = "[PROCESS_EVENT]"
     if text.startswith(prefix):
         try:
+            if len(text) > 65536:
+                return _LOG_UNAVAILABLE
             event = json.loads(text[len(prefix):].strip())
             if isinstance(event, dict):
-                return prefix + json.dumps(_redact_log_value(event), separators=(",", ":"))
-        except Exception:
+                return prefix + " " + json.dumps(_redact_log_value(event), separators=(",", ":"), allow_nan=False)
+        except (ValueError, RecursionError, OverflowError):
             pass
-    return _redact_sensitive_text(text)
+        return _LOG_UNAVAILABLE
+    return _redact_log_value(text)
 
 def _write_boot_log(msg):
     global _boot_log_write_count
@@ -337,10 +390,14 @@ _external_log_processes = {}
 _external_log_health = {}
 _service_generation = 0
 _linux_child_subreaper_enabled = False
-_runtime_unavailable_notified = set()
+_runtime_unavailable_notified = {}
+
+class MissingServiceProgram(RuntimeError):
+    """The requested executable cannot start on this host without intervention."""
 _last_error_fingerprint = None
 _last_error_sent_at = 0
 _control_plane_online = True
+_heartbeat_failures = 0
 _last_control_plane_log_at = 0
 _control_plane_backoff = 5
 _current_payload_hash = ""
@@ -496,14 +553,17 @@ def _bounded_agent_log(message, limit=2048):
     if len(text) <= limit:
         return text
     prefix = "[PROCESS_EVENT] "
-    if not text.startswith(prefix):
+    unavailable = _LOG_UNAVAILABLE if len(_LOG_UNAVAILABLE) <= limit else ""
+    if not text.startswith(prefix.rstrip()):
+        if _LOG_JSON.match(text):
+            return '{"truncated":true}' if limit >= 18 else ""
         return text[:limit]
     try:
-        event = json.loads(text[len(prefix):].strip())
-    except Exception:
-        return text[:limit]
+        event = json.loads(text[len(prefix.rstrip()):].strip())
+    except (ValueError, RecursionError, OverflowError):
+        return unavailable
     if not isinstance(event, dict):
-        return text[:limit]
+        return unavailable
 
     original_message = str(event.get("message") or "")
     event["message"] = ""
@@ -513,7 +573,8 @@ def _bounded_agent_log(message, limit=2048):
         event["recent_output"] = event["recent_output"][-2:]
         for item in event["recent_output"]:
             if isinstance(item, dict) and "message" in item:
-                item["message"] = str(item.get("message") or "")[:200]
+                line = str(item.get("message") or "")
+                item["message"] = '{"truncated":true}' if len(line) > 200 and _LOG_JSON.match(line) else line[:200]
 
     def render():
         return prefix + json.dumps(event, separators=(",", ":"))
@@ -523,14 +584,22 @@ def _bounded_agent_log(message, limit=2048):
         event.pop("recent_output", None)
         rendered = render()
     available = max(0, limit - len(rendered))
-    event["message"] = original_message[:available]
+    structured = _LOG_JSON.match(original_message)
+    # A byte cut inside an embedded JSON string destroys the logger record.
+    event["message"] = original_message if structured else original_message[:available]
     rendered = render()
+    if structured and len(rendered) > limit:
+        event["message"] = '{"message":"Log entry exceeded the telemetry limit.","truncated":true}'
+        rendered = render()
+        if len(rendered) > limit:
+            event["message"] = ""
+            rendered = render()
     while len(rendered) > limit and event["message"]:
         event["message"] = event["message"][:-(len(rendered) - limit)]
         rendered = render()
     if len(rendered) <= limit:
         return rendered
-    return prefix + json.dumps({
+    fallback = prefix + json.dumps({
         "service": str(event.get("service") or "application")[:120],
         "stream": str(event.get("stream") or "process")[:32],
         "level": str(event.get("level") or "info")[:32],
@@ -538,6 +607,7 @@ def _bounded_agent_log(message, limit=2048):
         "truncated": True,
         "original_message_length": len(original_message),
     }, separators=(",", ":"))
+    return fallback if len(fallback) <= limit else unavailable
 
 def report_log(msg):
     safe_msg = _redact_runtime_log_message(msg)
@@ -837,18 +907,26 @@ def _evaluate_runtime_candidate_stability(now=None):
     return "rolled-back"
 
 def _set_control_plane_status(online, detail=""):
-    global _control_plane_online, _last_control_plane_log_at, _control_plane_backoff
+    global _control_plane_online, _last_control_plane_log_at, _control_plane_backoff, _heartbeat_failures
     now = time.time()
     if online:
-        if not _control_plane_online:
-            report_log(f"[INFO] Control plane connection restored{': ' + detail if detail else ''}")
-            _append_local_audit("control_plane_restored", detail=detail)
+        # A lock response establishes reachability, not an accepted heartbeat.
+        # Keep the missed count until the next successful heartbeat.
+        if detail in {"workspace locked", "workspace locked (continuity)"}:
+            if not _control_plane_online:
+                report_log("[WARN] Control plane reachable. Workspace locked. Heartbeat confirmation is still pending.")
+                _append_local_audit("control_plane_reachable_locked", detail=detail, missed=_heartbeat_failures)
+        elif _heartbeat_failures:
+            report_log(f"[INFO] Heartbeat confirmed after {_heartbeat_failures} missed confirmations")
+            _append_local_audit("control_plane_restored", detail=detail, missed=_heartbeat_failures, recovered_at=now)
+            _heartbeat_failures = 0
         _control_plane_online = True
         _control_plane_backoff = 5
         return
+    _heartbeat_failures += 1
     if _control_plane_online or (now - _last_control_plane_log_at) >= 60:
-        report_log(f"[WARN] Control plane unavailable{': ' + detail if detail else ''}; keeping local services alive")
-        _append_local_audit("control_plane_unavailable", detail=detail, backoff=_control_plane_backoff)
+        report_log(f"[WARN] Heartbeat unconfirmed ({_heartbeat_failures} missed): {detail}. Application health is checked separately.")
+        _append_local_audit("control_plane_unavailable", detail=detail, missed=_heartbeat_failures, backoff=_control_plane_backoff)
         _last_control_plane_log_at = now
     _control_plane_online = False
     _control_plane_backoff = min(60, max(5, int(_control_plane_backoff * 1.7)))
@@ -973,16 +1051,19 @@ def _record_runtime_failure(error, component="gateway", terminal=False):
         cause = _redact_runtime_log_message(str(error)).strip()[-1000:]
         port_conflict = isinstance(error, OSError) and getattr(error, "errno", None) in {48, 98, 10048}
         port_conflict = port_conflict or "address already in use" in cause.lower()
-        blocked = port_conflict or count >= RUNTIME_RESTART_MAX_ATTEMPTS
+        missing_program = isinstance(error, MissingServiceProgram)
+        blocked = missing_program or port_conflict or count >= RUNTIME_RESTART_MAX_ATTEMPTS
         _runtime_recovery.update({
             "component": component, "cause": cause, "attempts": count,
             "limit": RUNTIME_RESTART_MAX_ATTEMPTS, "failed_at": time.time(),
             "phase": "blocked" if blocked else "retrying",
-            "reason": "port_conflict" if port_conflict else "restart_limit" if blocked else "runtime_failure",
-            "next_action": "A fixed port is occupied. Free it or publish a corrected port contract, then explicitly restart; the existing listener was not stopped."
+            "reason": "missing_program" if missing_program else "port_conflict" if port_conflict else "restart_limit" if blocked else "runtime_failure",
+            "next_action": "Install the required program on the assigned server, check the service PATH and restart this workload." if missing_program else
+                "A fixed port is occupied. Free it or publish a corrected port contract, then explicitly restart; the existing listener was not stopped."
                 if port_conflict else "Inspect the failure and retry deliberately after correcting its cause."
                 if blocked else "Retry the same verified runtime with bounded backoff.",
-            "repair": {"status": "blocked", "action": "port_conflict_diagnosis", "detail": "Changing ports or stopping another process requires an explicit operator change."}
+            "repair": {"status": "blocked", "action": "install_required_program", "detail": "A required service program is unavailable. Correct the service PATH or install the dependency before retrying."}
+                if missing_program else {"status": "blocked", "action": "port_conflict_diagnosis", "detail": "Changing ports or stopping another process requires an explicit operator change."}
                 if port_conflict else {"status": "failed", "action": "verified_known_good", "detail": "The restored package also failed; automatic recovery is stopped."}
                 if blocked and previous.get("repair_attempted") else previous.get("repair", {"status": "pending", "action": "verified_runtime_recovery"}),
         })
@@ -1257,7 +1338,15 @@ def _signed_post_json(path, payload, timeout=10):
     request_nonce = headers["X-Infraveil-Nonce"]
     resolved_timeout = timeout if isinstance(timeout, tuple) else (HTTP_CONNECT_TIMEOUT, timeout)
     response = HTTP.post(f"{BASE_URL}{path}", headers=headers, data=body, timeout=resolved_timeout)
-    verify_response_signature(response, request_nonce, path)
+    try:
+        verify_response_signature(response, request_nonce, path)
+    except RuntimeError as error:
+        # Distinguish an observed transport status from an authenticated
+        # rejection. No unverified response can confirm a heartbeat or lock.
+        status = getattr(response, "status_code", None)
+        if path == "/agent/heartbeat" and type(status) is int and 100 <= status <= 599:
+            raise RuntimeError(f"Heartbeat response unverified (HTTP {status})") from error
+        raise
     return response
 
 def _signed_get(path, params=None, timeout=10):
@@ -1295,6 +1384,26 @@ def _clear_payload_failures():
     global _payload_failures
     _payload_failures = []
 
+def _managed_process_rss(name, proc):
+    """Return only this managed instance's resident bytes, never a host or group total."""
+    if not sys.platform.startswith("linux") or proc is None or proc.poll() is not None:
+        return None
+    try:
+        import psutil
+    except ImportError:
+        return None
+    try:
+        observed = psutil.Process(proc.pid)
+        rss = observed.memory_info().rss
+        if (type(rss) is int and rss > 0 and observed.is_running()
+                and _service_processes.get(name) is proc and proc.poll() is None):
+            return rss
+    except (psutil.Error, AttributeError, OSError, ValueError):
+        # psutil.AccessDenied/NoSuchProcess must not discard a heartbeat.
+        pass
+    return None
+
+
 def heartbeat():
     global _pending_cache_purge_ack, _completed_cache_purge_request_id, _app_restart_result
     try:
@@ -1310,6 +1419,7 @@ def heartbeat():
     managed_services = {
         name: {
             "pid": getattr(proc, "pid", 0),
+            "process_rss_bytes": _managed_process_rss(name, proc) if proc is not None else None,
             "alive": bool(proc is not None and proc.poll() is None),
             "healthy": bool(proc is not None and proc.poll() is None and _service_health_failures.get(name, 0) == 0 and _service_health_observed(name)),
             "health_observed_at": _service_health_observed_at.get(name, 0),
@@ -1334,11 +1444,14 @@ def heartbeat():
             "log_capture": _journal_capture_summary(name),
         }
 
+    launch_id = os.environ.get("INFRAVEIL_RUNTIME_RETRY_ID", "")
     runtime = {
         **_runtime_capability_summary(),
         "app_restart_protocol": int(sys.platform.startswith("linux")),
         "app_restart_host": LAUNCHER_HOST_ID,
         "pid": os.getpid(),
+        # Use this process's launch ID, never the previous recovery file.
+        "launch_command_id": launch_id if re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", launch_id) else "",
         "control_plane_online": _control_plane_online,
         "payload_hash": _current_payload_hash,
         "payload_started_at": _current_payload_started_at,
@@ -1375,6 +1488,7 @@ def heartbeat():
         "runtime": runtime,
         "audit_chain": {"head": _audit_chain_head, "seq": _audit_chain_seq},
     }
+    heartbeat_payload["gateway_counter_version"] = 1
     gateway_report = _gateway_spool.prepare(_gateway_minutes.snapshot(_gateway_thread if runtime["gateway_alive"] else None))
     if gateway_report["minutes"]:
         heartbeat_payload["gateway_observations"] = gateway_report
@@ -1389,12 +1503,13 @@ def heartbeat():
     if r.status_code == 423:
         raise _workspace_locked_from_response(r)
     if r.status_code != 200:
-        raise RuntimeError("Heartbeat rejected")
+        raise RuntimeError(f"Heartbeat rejected (HTTP {r.status_code})")
     data = r.json()
     if not isinstance(data, dict):
         raise RuntimeError("Heartbeat response is not a JSON object")
     if sent_restart and data.get("app_restart_result_ack") == sent_restart["command_id"] and sent_restart == _app_restart_result:
         _app_restart_result = {}
+    _gateway_success.heartbeat(data.get("gateway_counter_version") == 1)
     _gateway_minutes.acknowledge(gateway_report, data.get("gateway_observations_ack"))
     _gateway_spool.acknowledge(gateway_report, data.get("gateway_observations_ack"))
     if sent_cache_ack and _pending_cache_purge_ack == sent_cache_ack:
@@ -1472,7 +1587,7 @@ def fetch_payload():
         _clear_payload_failures()
         _append_local_audit("payload_verified", payload_hash=local_hash)
         return raw_zip
-    raise RuntimeError("Fetch failed")
+    raise RuntimeError(f"Application package download failed (HTTP {r.status_code})")
 
 def _server_payload_hash():
     """Return the control plane's desired payload hash or raise on an unverifiable response."""
@@ -1824,11 +1939,62 @@ def _ensure_event_post_workers():
         _event_post_worker_threads.append(worker)
         worker.start()
 
+_PRIVATE_PATH_LABELS = frozenset({
+    "access-code", "access-token", "credential", "credentials", "invite", "magic-link",
+    "nonce", "password-reset", "private-key", "recovery-code", "reset", "reset-password",
+    "secret", "signature", "token", "totp", "verification-code", "verify",
+})
+_PRIVATE_PATH_FIELD = re.compile(
+    r"^(access[-_]?code|access[-_]?token|credential|invite|nonce|password[-_]?reset|"
+    r"private[-_]?key|recovery[-_]?code|secret|signature|token|totp|verification[-_]?code)([:=._-]).+$",
+    re.IGNORECASE,
+)
+
+def _gateway_observation_path(path):
+    """Protect known private segments after routing. Keep literal delimiters distinct on receipt."""
+    segments = path.split("/")
+    previous = ""
+    for index, segment in enumerate(segments):
+        if not segment:
+            continue
+        field = _PRIVATE_PATH_FIELD.match(segment)
+        if previous in _PRIVATE_PATH_LABELS or re.fullmatch(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}", segment):
+            segments[index] = "[REDACTED]"
+        elif field:
+            segments[index] = field.group(1) + field.group(2) + "[REDACTED]"
+        else:
+            segments[index] = segment.replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+        previous = re.sub(r"[^a-z0-9]+", "-", segment.lower()).strip("-")
+    return "/".join(segments)
+
+def _protect_gateway_observation(payload):
+    original = payload.get("path")
+    if not isinstance(original, str) or not original:
+        return
+    safe = _gateway_observation_path(original)
+    if safe == original:
+        return
+    # Pipeline dimensions can repeat the path in dictionary keys and values.
+    def protect(value):
+        if isinstance(value, str):
+            return value.replace(original, safe)
+        if isinstance(value, dict):
+            return {protect(key): protect(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [protect(item) for item in value]
+        return value
+    payload["path"] = safe
+    for key in ("message", "telemetry"):
+        if key in payload:
+            payload[key] = protect(payload[key])
+
 def _enqueue_event_post(path, payload, timeout=5):
     global _event_post_drop_count
     _ensure_event_post_workers()
     event_id = f"{AGENT_ID}-{uuid.uuid4().hex}"
     payload = dict(payload or {})
+    if path in ("/agent/network-event", "/agent/security-event"):
+        _protect_gateway_observation(payload)
     payload.setdefault("event_id", event_id)
     try:
         _event_post_queue.put_nowait({
@@ -2037,6 +2203,124 @@ class GatewayMinuteSpool:
                 except OSError:pass
 
 
+
+# Low-risk HTTP successes use an authenticated count-only envelope. Retain
+# immediate failure evidence and a real response when a route starts working.
+# No customer path, IP, header or body is carried by the aggregate.
+class GatewaySuccessCounts:
+    limits_ms = (10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000)
+    max_count = 1000000
+    def __init__(self, clock):
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.enabled = False
+        self.slot = None
+        self.samples = set()
+        self.recovery = {}
+        self.count = self.pipeline = 0
+        self.stacks = {}
+        self.bins = [0] * (len(self.limits_ms) + 1)
+
+    def flush_locked(self):
+        if not self.count:
+            return True
+        batch = dict(version=1, count=self.count, duration_ms=list(self.bins))
+        if self.pipeline:
+            batch["pipeline"] = dict(requests=self.pipeline, stacks=dict(self.stacks))
+        if not _enqueue_event_post("/agent/network-event", {
+                "client_id": CLIENT_ID, "agent_id": AGENT_ID, "success_counts": batch}, timeout=3):
+            return False
+        self.count = self.pipeline = 0
+        self.stacks.clear()
+        self.bins = [0] * len(self.bins)
+        return True
+
+    def heartbeat(self, enabled):
+        with self.lock:
+            self.enabled = enabled
+            if enabled:
+                self.flush_locked()
+
+    def observe(self, method, path, telemetry):
+        if not self.enabled:
+            return False
+        status = telemetry.get("status")
+        if type(status) is not int or type(path) is not str or len(path) > 500:
+            return False
+        # Internal paths are excluded by the receiver. Never fold them into totals.
+        if path.startswith(("/agent/", "/launcher/")) or path == "/report":
+            return False
+        key = (str(method)[:20], path)
+        stacks = set()
+        runs = telemetry.get("stack_runs") or []
+        if status < 400 and runs:
+            if not isinstance(runs,list) or len(runs)>64:
+                return False
+            for run in runs:
+                if (not isinstance(run,dict) or run.get("decision") != "allow"
+                        or run.get("risk_score") or run.get("logs")
+                        or run.get("decision_reason") not in (None,"","allow")
+                        or not isinstance(run.get("id"),str)
+                        or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}",run["id"])):
+                    return False
+                stacks.add(run["id"])
+            if len(stacks)>32:
+                return False
+        now = self.clock()
+        with self.lock:
+            if not self.enabled:
+                return False
+            if status >= 400:
+                if 500 <= status <= 599:
+                    if len(self.recovery) >= 128 and key not in self.recovery:
+                        del self.recovery[next(iter(self.recovery))]
+                    self.recovery[key] = (now, None)
+                return False
+            if any(telemetry.get(k) is not None and not isinstance(telemetry[k],dict)
+                   for k in ("waf","rate_limit")):
+                return False
+            if (not 200 <= status < 300 or telemetry.get("decision") != "allow"
+                    or telemetry.get("transport") != "streaming-http"
+                    or telemetry.get("decision_reason") not in (None, "", "allow")
+                    or any(telemetry.get(k) for k in ("risk_score","matched_rule_ids","starter_error_ref",
+                                                      "pipeline_logs","security_events"))
+                    or (telemetry.get("waf") or {}).get("score")
+                    or (telemetry.get("waf") or {}).get("simulated_action") in ("block","rate_limit")
+                    or (telemetry.get("rate_limit") or {}).get("reason") == "rate_limit"):
+                return False
+            slot = int(now // 30)
+            if self.slot != slot:
+                self.samples.clear()
+                self.slot = slot
+            previous = self.recovery.get(key)
+            recovering = False
+            if previous is not None and 0 <= now-previous[0] <= 900:
+                if previous[1] is None or now - previous[1] >= 10:
+                    recovering = True
+                    self.recovery[key] = (previous[0], now)
+            elif previous is not None:
+                del self.recovery[key]
+            sample = (key, tuple(sorted(stacks))) if stacks else key
+            if recovering or (len(self.samples) < 6 and sample not in self.samples):
+                if len(self.samples) < 6:
+                    self.samples.add(sample)
+                return False
+            if (self.count >= self.max_count or (stacks and len(stacks.union(self.stacks))>32)) and not self.flush_locked():
+                return False
+            self.count += 1
+            if stacks:
+                self.pipeline += 1
+                for stack in stacks:
+                    self.stacks[stack] = self.stacks.get(stack,0)+1
+            duration = telemetry.get("duration_ms")
+            if type(duration) in (int,float) and 0 <= duration <= 86400000:
+                i = 0
+                while i < len(self.limits_ms) and duration > self.limits_ms[i]:
+                    i += 1
+                self.bins[i] += 1
+            return True
+
+_gateway_success = GatewaySuccessCounts(time.monotonic)
 _gateway_minutes = GatewayMinuteReports(time.time)
 _gateway_spool = GatewayMinuteSpool(
     os.path.join(_agent_root(),"gateway_minutes_"+hashlib.sha256((str(CLIENT_ID)+"\0"+str(AGENT_ID)).encode()).hexdigest()[:24]),
@@ -2046,6 +2330,8 @@ def _report_network_event(ip, method, path, environ, body_preview="", telemetry=
                           body_size=None, body_hash="", body_inspection="", content_type=""):
     try:
         _gateway_minutes.observe(ip, telemetry or {})
+        if _gateway_success.observe(method, path, telemetry or {}):
+            return
         headers = {}
         for k, v in environ.items():
             if k.startswith("HTTP_") and k not in ("HTTP_HOST", "HTTP_CONNECTION", "HTTP_COOKIE", "HTTP_AUTHORIZATION"):
@@ -2064,7 +2350,7 @@ def _report_network_event(ip, method, path, environ, body_preview="", telemetry=
                 "path": path,
                 "ip": ip,
                 "user_agent": environ.get("HTTP_USER_AGENT", "")[:200],
-                "headers": headers,
+                "headers": _redact_sensitive_headers(headers) if headers else {},
                 "payload_metadata": {
                     "captured": False,
                     "size_bytes": int(body_size or 0),
@@ -2119,6 +2405,10 @@ def _dim_value(ctx, name):
         return telemetry.get("route_group") or _route_family(ctx.get("path"))
     if name == "status":
         return str(ctx.get("upstream_status") or ctx.get("response_status") or ctx.get("proposed_status") or "allow")
+    if name == "headers":
+        return _redact_sensitive_headers(ctx.get("headers") or {})
+    if name in ("query", "path_query", "body_text", "body_preview", "_policy_snapshot"):
+        return "[REDACTED]"
     return telemetry.get(name, ctx.get(name, "(unknown)"))
 
 
@@ -2620,6 +2910,8 @@ def _finalize_pipeline_reporting(ctx):
     telemetry["pipeline_logs"] = list(ctx.get("pipeline_logs", []))
     telemetry["stack_runs"] = list(ctx.get("stack_runs", []))
     telemetry["status"] = int(ctx.get("upstream_status") or ctx.get("response_status") or 0)
+    # A pipeline may enrich arbitrary dimensions but cannot assert an app reply.
+    telemetry["upstream_status"] = ctx.get("upstream_status")
     telemetry["body_inspection"] = str(ctx.get("body_inspection") or "")
     telemetry["matched_rule_ids"] = list(ctx.get("matched_rule_ids") or [])
     telemetry["waf_revision"] = str(ctx.get("waf_revision") or "")
@@ -2879,11 +3171,13 @@ class InfraveilSecurityMiddleware:
         decision, status, decision_body, decision_type, ctx = _gateway_security_decision(
             method, path_query, ip, country, ua, headers, content_length,
             body_text=body_text, body_hash=body_hash, body_inspection=inspection_state, policy=policy,
+            request_path=path,
         )
 
-        def report(status_code):
-            ctx["upstream_status"] = int(status_code or 0)
-            ctx["response_status"] = int(status_code or ctx.get("response_status") or 0)
+        def report(status_code, *, from_app=False):
+            ctx["upstream_status"] = int(status_code) if from_app and status_code else None
+            ctx["response_status"] = int(status_code or 0)
+            ctx.setdefault("telemetry", {})["transport"] = "wsgi" if decision == "allow" else "blocked-http"
             _report_network_event(
                 ip, method, path, environ, body_preview=body_text,
                 telemetry=_finalize_pipeline_reporting(ctx),
@@ -2912,19 +3206,19 @@ class InfraveilSecurityMiddleware:
             start_response(_proxy_status_line(status), response_headers)
             return [decision_body]
 
-        captured = {"status": 200}
+        captured = {"status": None}
         def capture_start_response(status_line, response_headers, exc_info=None):
             try:
                 captured["status"] = int(str(status_line).split(" ", 1)[0])
             except Exception:
-                captured["status"] = 500
+                captured["status"] = None
             if exc_info is None:
                 return start_response(status_line, response_headers)
             return start_response(status_line, response_headers, exc_info)
 
         try:
             response = self.app(environ, capture_start_response)
-            report(captured["status"])
+            report(captured["status"], from_app=True)
             return response
         except Exception:
             ctx["decision_reason"] = "upstream_exception"
@@ -4212,7 +4506,7 @@ def _systemd_unit_properties(unit):
         result = subprocess.run(
             [
                 "systemctl", "show", unit, "--no-page",
-                "--property=ActiveState,SubState,MainPID,ExecMainStatus,MemoryCurrent",
+                "--property=ActiveState,SubState,MainPID,ExecMainStatus,MemoryCurrent,InvocationID",
             ],
             capture_output=True,
             text=True,
@@ -4246,6 +4540,7 @@ def _systemd_unit_properties(unit):
         "pid": pid,
         "exit_status": exit_status,
         "memory_current_bytes": max(0, memory_current),
+        "invocation_id": values.get("InvocationID", ""),
     }
 
 
@@ -4287,7 +4582,8 @@ def _external_service_status(spec):
     import psutil
 
     binding_ok, _invocation, binding_reason = _external_service_binding(spec)
-    properties = _systemd_unit_properties(str(spec.get("unit") or ""))
+    properties = dict(_systemd_unit_properties(str(spec.get("unit") or "")))
+    observed_invocation = properties.pop("invocation_id", "")
     pid = int(properties.get("pid") or 0)
     result = {
         "identity_bound": binding_ok,
@@ -4295,6 +4591,7 @@ def _external_service_status(spec):
         "alive": properties.get("active_state") == "active",
         "cpu_percent": 0.0,
         "memory_rss_bytes": max(0, int(properties.get("memory_current_bytes") or 0)),
+        "process_rss_bytes": None,
         "memory_percent": 0.0,
     }
     if result["memory_rss_bytes"]:
@@ -4309,6 +4606,11 @@ def _external_service_status(spec):
             process = psutil.Process(pid)
             result["cpu_percent"] = round(float(process.cpu_percent(interval=None) or 0.0), 2)
             result["memory_rss_bytes"] = int(process.memory_info().rss)
+            # Keep the legacy fallback for old readers. The distinct process
+            # field never falls back to systemd's unit-wide MemoryCurrent.
+            if (binding_ok and observed_invocation and _invocation == observed_invocation
+                    and result["alive"] and result["memory_rss_bytes"] > 0 and process.is_running()):
+                result["process_rss_bytes"] = result["memory_rss_bytes"]
             result["memory_percent"] = round(float(process.memory_percent() or 0.0), 3)
         except Exception:
             pass
@@ -4555,11 +4857,13 @@ def _run_manifest_command(label, name, command, cwd, env, runtime="generic"):
         if not command:
             continue
         step_label = f"{label} [{idx}/{len(commands)}]" if len(commands) > 1 else label
-        report_log(f"[INFO] {step_label} [{name}] {command}")
+        # Commands and installer output can include credentials, private paths
+        # and other arguments. Report the failing stage and safe cause instead.
+        report_log(f"[INFO] {step_label} [{name}]")
         try:
             parts = shlex.split(command, posix=(os.name != "nt"))
-        except Exception as exc:
-            raise RuntimeError(f"{step_label} command for {name} could not be parsed safely: {exc}")
+        except Exception:
+            raise RuntimeError(f"{step_label} command for {name} could not be parsed safely. Check quoting.") from None
         if not parts:
             continue
         if any(token in command for token in ("&&", "||", ";", "|", "`", "$(", "\n", "\r")):
@@ -4571,16 +4875,31 @@ def _run_manifest_command(label, name, command, cwd, env, runtime="generic"):
         try:
             subprocess.check_output(parts, cwd=cwd, env=env, shell=False, stderr=subprocess.STDOUT, timeout=300,
                 creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0))
+        except FileNotFoundError as exc:
+            if exc.filename == cwd or not os.path.isdir(cwd):
+                raise RuntimeError(f"{step_label} [{name}] working directory is missing. Check the service folder in the package.") from None
+            program = os.path.basename(parts[0]).lower()
+            if program in {"npm", "npm.exe", "npx", "npx.exe"}:
+                detail = "npm or its Node.js interpreter is missing. Install Node.js LTS with npm"
+            elif program in {"node", "nodejs", "node.exe"}:
+                detail = "Node.js is missing. Install Node.js LTS"
+            else:
+                detail = "A required program or its interpreter is missing. Check the command and install the required program"
+            message = f"{step_label} [{name}]: {detail}, check the service PATH and restart this workload."
+            report_log(f"[ERROR] {message}")
+            raise MissingServiceProgram(message) from None
+        except PermissionError:
+            raise RuntimeError(f"{step_label} [{name}] permission denied. Check the service directory and executable permissions.") from None
         except subprocess.CalledProcessError as exc:
-            output = (exc.output or b"").decode("utf-8", errors="replace").strip()
-            tail = output[-4000:] if output else "(no output captured)"
-            report_log(f"[ERROR] {step_label} [{name}] failed with exit {exc.returncode}: {tail}")
-            raise RuntimeError(f"{step_label} command for {name} failed with exit {exc.returncode}: {tail}") from exc
-        except subprocess.TimeoutExpired as exc:
-            output = (exc.output or b"").decode("utf-8", errors="replace").strip()
-            tail = output[-4000:] if output else "(no output captured)"
-            report_log(f"[ERROR] {step_label} [{name}] timed out after 300s: {tail}")
-            raise RuntimeError(f"{step_label} command for {name} timed out after 300s: {tail}") from exc
+            message = f"{step_label} [{name}] failed with exit {exc.returncode}. Inspect the command in the runtime contract."
+            report_log(f"[ERROR] {message}")
+            raise RuntimeError(message) from None
+        except subprocess.TimeoutExpired:
+            message = f"{step_label} [{name}] timed out after 300s."
+            report_log(f"[ERROR] {message}")
+            raise RuntimeError(message) from None
+        except OSError as exc:
+            raise RuntimeError(f"{step_label} [{name}] could not run ({type(exc).__name__}). Check the command and service folder.") from None
 
 def _normalize_service_command(runtime, command):
     return _agent_service_planner.normalize_command(runtime, command)
@@ -4596,7 +4915,7 @@ def _resolve_service_layout(svc, workspace, cwd, start, runtime):
 
 def _start_service_process(name, runtime, start, cwd, env):
     start = _normalize_service_command(runtime, start)
-    report_log(f"[INFO] Starting process service [{name}] runtime={runtime} command={start}")
+    report_log(f"[INFO] Starting process service [{name}] runtime={runtime}")
     generation = _service_generation
     if name in _service_health_specs:
         _service_health_specs[name]["started_at"] = time.time()
@@ -4618,21 +4937,23 @@ def _start_service_process(name, runtime, start, cwd, env):
         report_log(f"[ERROR] Empty command after parsing")
         return None
     exe = start_parts[0]
-    exe_available = bool(shutil.which(exe)) or (os.path.isabs(exe) and os.path.exists(exe))
-    if not exe_available:
-        rt = str(runtime or "").lower()
+    exe_available = bool(shutil.which(exe, path=env.get("PATH"))) or (os.path.isfile(os.path.join(cwd, exe)) and os.path.dirname(exe))
+    def missing_program():
         base = os.path.basename(exe).lower()
-        if rt == "node" or "node" in base:
-            detail = "Node.js is not installed on this machine, so Node services are skipped here. Install the LTS build from https://nodejs.org/en/download to run them. This is a host requirement, not an Infraveil issue."
-        elif rt == "python" or "python" in base:
-            detail = "Python was not found on PATH for this service, so it is skipped here. Install it from https://www.python.org/downloads/ to run it. This is a host requirement, not an Infraveil issue."
+        if base in {"node", "nodejs", "node.exe"}:
+            detail = "Node.js is missing from the service PATH. Install Node.js LTS on the assigned server and restart this workload."
+        elif base.startswith("python"):
+            detail = "Python is missing from the service PATH. Check the interpreter on the assigned server."
         else:
-            detail = f"Required program '{exe}' is not installed on this machine, so the service is skipped here. This is a host requirement, not an Infraveil issue."
-        if name not in _runtime_unavailable_notified:
-            _runtime_unavailable_notified.add(name)
-            report_log(f"[INFO] Skipping service [{name}]: {detail}")
+            detail = "The service executable was not found. Check the start command and service PATH."
+        if _runtime_unavailable_notified.get(name) != detail:
+            _runtime_unavailable_notified[name] = detail
+            report_log(f"[ERROR] Service [{name}]: {detail}")
         return None
-    _runtime_unavailable_notified.discard(name)
+
+    if not exe_available:
+        return missing_program()
+    _runtime_unavailable_notified.pop(name, None)
     port = None
     try:
         port = int((_service_health_specs.get(name) or {}).get("port") or 0)
@@ -4679,18 +5000,13 @@ def _start_service_process(name, runtime, start, cwd, env):
         threading.Thread(target=_stream_process_output, args=(name, proc.stderr, "[ERROR]"), daemon=True).start()
         threading.Thread(target=_watch_service_process, args=(name, runtime, proc, generation), daemon=True).start()
         return proc
-    except FileNotFoundError:
-        exe = os.path.basename(str(start_parts[0])).lower() if start_parts else ""
-        rt = str(runtime or "").lower()
-        if rt == "node" or "node" in exe:
-            report_log(f"[ERROR] Service [{name}] needs Node.js, which is not installed or not on PATH. Install the LTS build from https://nodejs.org/en/download, then restart the launcher.")
-        elif rt == "python" or "python" in exe:
-            report_log(f"[ERROR] Service [{name}] needs Python, which is not installed or not on PATH. Install it from https://www.python.org/downloads/, then restart the launcher.")
-        else:
-            report_log(f"[ERROR] Service [{name}] could not start: '{start_parts[0] if start_parts else runtime}' was not found on PATH. Install it or correct the command, then restart the launcher.")
+    except FileNotFoundError as exc:
+        if exc.filename != cwd:
+            return missing_program()
+        report_log(f"[ERROR] Service [{name}]: The service working directory is missing. Check the package layout.")
         return None
     except Exception as e:
-        report_log(f"[ERROR] Failed to start service [{name}]: {e}")
+        report_log(f"[ERROR] Failed to start service [{name}] ({type(e).__name__}). Check its start command and file permissions.")
         return None
 
 def _restart_managed_application(offer):
@@ -4705,6 +5021,8 @@ def _restart_managed_application(offer):
     instance = offer.get("instance")
     result = {"command_id": command_id, "instance": instance, "status": "failed"}
     _app_restart_result = result
+    # Send a bounded stage code, never exception text, launch arguments or file paths.
+    failure = "target_unconfirmed"
     try:
         proc = _service_processes.get(name)
         spec = _service_specs.get(name)
@@ -4714,6 +5032,9 @@ def _restart_managed_application(offer):
                 or time.time() >= offer.get("expires_at", 0) or not spec or not proc
                 or not instance or getattr(proc, "_iv_instance", None) != instance or proc.poll() is not None
                 or os.getpgid(proc.pid) != proc.pid):
+            failure = ("offer_expired" if time.time() >= offer.get("expires_at", 0)
+                       else "release_changed" if offer.get("expected_payload_hash") != _current_payload_hash
+                       else "target_changed")
             raise RuntimeError("Application target changed")
         import psutil
         # A daemonized child can leave the launch group. Refuse a partial
@@ -4722,9 +5043,11 @@ def _restart_managed_application(offer):
         for child in psutil.Process(os.getpid()).children(recursive=True):
             try:
                 if os.getpgid(child.pid) != proc.pid and (child in descendants or child.environ().get("INFRAVEIL_SERVICE_INSTANCE") == instance):
+                    failure = "detached_child"
                     raise RuntimeError("Application has a detached child")
             except (ProcessLookupError, psutil.NoSuchProcess, psutil.ZombieProcess):
                 continue
+        failure = "stop_unconfirmed"
         proc._iv_operator_restart = True
         os.killpg(proc.pid, signal.SIGTERM)
         for grace, force in ((2.0, False), (1.5, True)):
@@ -4757,13 +5080,17 @@ def _restart_managed_application(offer):
         else:
             raise RuntimeError("Previous application group still present")
         if _shutdown or _service_specs.get(name) is not spec or proc.poll() is None:
+            failure = "lifecycle_changed"
             raise RuntimeError("Application lifecycle changed")
+        failure = "replacement_unconfirmed"
         replacement = _start_service_process(name, spec["runtime"], spec["start"], spec["cwd"], spec["env"])
         if replacement is None or replacement.poll() is not None:
             raise RuntimeError("Replacement application did not start")
         result.update(status="started", replacement_instance=replacement._iv_instance)
         _append_local_audit("application_restarted", service=name, command_id=command_id, pid=replacement.pid)
     except Exception as exc:
+        if result["status"] == "failed":
+            result["reason_code"] = failure
         _append_local_audit("application_restart_failed", service=name, command_id=command_id, reason=str(exc)[:160])
     return True
 
@@ -4791,8 +5118,11 @@ def _redact_sensitive_headers(headers):
     for key, value in headers.items():
         normalized = re.sub(r"[^a-z0-9]+", "-", str(key).strip().lower()).strip("-")
         if (
-            normalized in _SENSITIVE_HEADER_KEYS or normalized == "x-infraveil-edge"
-            or normalized.endswith(("-api-key", "-auth-token", "-session-token", "-authorization"))
+            normalized in _SENSITIVE_HEADER_KEYS
+            or normalized in {"x-infraveil-edge", "referer", "referrer", "api-key", "apikey",
+                              "token", "secret", "password", "signature", "credential", "session"}
+            or normalized.endswith(("-api-key", "-token", "-authorization", "-secret", "-password",
+                                    "-cookie", "-signature", "-credential", "-private-key", "-session-id"))
         ):
             clean[key] = "[REDACTED]"
         else:
@@ -5264,18 +5594,24 @@ def _blocked_ip_entry_is_active(entry, ip, now=None):
 
 def _gateway_security_decision(method, path_query, ip, country, ua, headers, content_length,
                                body_text="", body_hash="", body_inspection="not_inspected", policy=None,
-                               mcp_authenticated_body=False):
+                               mcp_authenticated_body=False, request_path=None):
     p = policy if isinstance(policy, dict) else _gateway_security_snapshot()
     path_query = str(path_query or "/")
-    parsed_path = urllib.parse.urlsplit(path_query)
-    path = parsed_path.path or "/"
+    if request_path is None:
+        parsed = urllib.parse.urlsplit(path_query)
+        path, query = parsed.path or "/", parsed.query
+    else:
+        # Already decoded by the HTTP server. A literal '?' or '#' within a
+        # path segment must not turn the end of the route into a query.
+        path = request_path
+        query = path_query[len(path) + 1:]
     compiled_waf = p.get("compiled_waf") if isinstance(p.get("compiled_waf"), dict) else {}
     ctx = {
         "ip": ip,
         "country": country,
         "path": path,
         "path_query": path_query,
-        "query": parsed_path.query,
+        "query": query,
         "method": method.upper(),
         "ua": ua[:200],
         "body_preview": body_text,
@@ -5283,7 +5619,9 @@ def _gateway_security_decision(method, path_query, ip, country, ua, headers, con
         "body_hash": body_hash,
         "body_inspection": body_inspection,
         "headers": headers,
-        "content_type": headers.get("Content-Type", ""),
+        # Header filtering returns a plain dict. Field names remain
+        # case-insensitive for both WAF evaluation and payload-shape stages.
+        "content_type": next((v for k, v in headers.items() if k.lower() == "content-type"), ""),
         "content_length": content_length,
         "risk_score": 0,
         "decision": None,
@@ -5511,6 +5849,26 @@ async def _gateway_mcp_authenticate_body(client, semaphore, auth_check_url, path
         return False
 
 
+def _starter_error_reference(client_id, manifest, svc, headers, connection_tokens):
+    """Read only the supplied Node example's two single-valued response fields."""
+    if (not isinstance(client_id, str)
+            or not re.fullmatch(r"demo-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", client_id)
+            or manifest.get("mode") != "process" or manifest.get("version") != 1
+            or manifest.get("port_allocation") != {"mode": "automatic"}
+            or not isinstance(svc, dict) or manifest.get("services") != [svc]
+            or not re.fullmatch(r"starter-api(?:-[1-9][0-9]{0,2})?", str(svc.get("name") or ""))
+            or svc.get("runtime") != "node" or svc.get("entrypoint") != "server.js"
+            or svc.get("start") != "node server.js" or svc.get("socket_activation") is not True
+            or manifest.get("routes") != [{"path": "/*", "service": svc["name"]}]
+            or {"x-demo-runtime", "x-demo-error-ref"}.intersection(connection_tokens)
+            or headers.getall("X-Demo-Runtime", []) != ["node"]):
+        return None
+    refs = headers.getall("X-Demo-Error-Ref", [])
+    if len(refs) == 1 and isinstance(refs[0], str) and re.fullmatch(r"v1\.[0-9a-f]{32}", refs[0]):
+        return refs[0]
+    return None
+
+
 def _run_aiohttp_gateway(
     manifest,
     listen,
@@ -5526,6 +5884,7 @@ def _run_aiohttp_gateway(
         policy_source = _wait_for_runtime_security_policy(timeout=policy_timeout)
         report_log(f"[INFO] External gateway startup policy gate satisfied by {policy_source}.")
     from aiohttp import web, ClientSession, ClientTimeout, WSMsgType, TCPConnector, DummyCookieJar
+    from yarl import URL
     global _GATEWAY_EDGE_SECRET
     gateway = manifest.get("gateway") if isinstance(manifest.get("gateway"), dict) else {}
     nginx_identity = gateway.get("client_identity") == "nginx-credential-v2"
@@ -5628,10 +5987,21 @@ def _run_aiohttp_gateway(
                 raise
 
     async def proxy_handler(request):
+        request_started = time.monotonic()
         raw_path = str(request.raw_path or "/").split("?", 1)[0] or "/"
         try:
             path = _canonical_gateway_request_path(raw_path)
         except ValueError:
+            # Include pre-policy rejections once in observed volume. Never send
+            # the raw invalid target, invent a route or attribute a policy hit.
+            try:
+                _gateway_minutes.observe(_aiohttp_request_ip(request), {
+                    "status": 400, "decision": "reject", "decision_reason": "invalid_path",
+                })
+            except Exception:
+                # Collection is best effort. Rejection must still close the
+                # connection with 400 when reporting is unavailable.
+                pass
             response = web.Response(status=400, text="Invalid request path.")
             response.force_close()
             return response
@@ -5768,7 +6138,7 @@ def _run_aiohttp_gateway(
         decision, status, decision_body, decision_type, ctx = _gateway_security_decision(
             request.method, path_query, ip, country, ua, headers, content_length,
             body_text=body_text, body_hash=body_hash, body_inspection=inspection_state, policy=policy,
-            mcp_authenticated_body=mcp_authenticated_body,
+            mcp_authenticated_body=mcp_authenticated_body, request_path=path,
         )
 
         if body_too_large:
@@ -5805,10 +6175,16 @@ def _run_aiohttp_gateway(
             if normalized not in ("HTTP_COOKIE", "HTTP_AUTHORIZATION", "HTTP_PROXY_AUTHORIZATION", "HTTP_X_INFRAVEIL_EDGE"):
                 trace_environ[normalized] = str(value)[:1000]
 
-        def report(status_code, transport="streaming-http"):
-            ctx["upstream_status"] = int(status_code or 0)
+        def report(status_code, transport="streaming-http", example_ref=None, *, from_app=False):
+            ctx["upstream_status"] = int(status_code) if from_app else None
             ctx["response_status"] = int(status_code or ctx.get("response_status") or 0)
             ctx.setdefault("telemetry", {})["transport"] = transport
+            ctx["telemetry"]["duration_ms"] = max(0, round((time.monotonic() - request_started) * 1000, 2))
+            # This field is reserved for the completed starter response. A
+            # request header, policy dimension or partial response cannot set it.
+            ctx["telemetry"].pop("starter_error_ref", None)
+            if example_ref:
+                ctx["telemetry"]["starter_error_ref"] = example_ref
             _report_network_event(
                 ip, request.method, path, trace_environ, body_preview=body_text,
                 telemetry=_finalize_pipeline_reporting(ctx),
@@ -5879,9 +6255,9 @@ def _run_aiohttp_gateway(
         if delay:
             await asyncio.sleep(delay)
 
-        upstream = f"http://127.0.0.1:{port}{raw_path}"
-        if request.query_string:
-            upstream += "?" + request.query_string
+        # The authority is fixed locally. Preserve the validated wire target
+        # exactly, including repeated query keys, '+' and escaped delimiters.
+        upstream = URL(f"http://127.0.0.1:{port}{request.raw_path}", encoded=True)
 
         if is_websocket:
             try:
@@ -5932,7 +6308,7 @@ def _run_aiohttp_gateway(
                 await asyncio.gather(client_to_upstream(), upstream_to_client(), return_exceptions=True)
             finally:
                 await ws_client.close()
-            report(101, "websocket")
+            report(101, "websocket", from_app=True)
             close_body_spool()
             return ws_server
 
@@ -5961,7 +6337,10 @@ def _run_aiohttp_gateway(
                 async for chunk in upstream_resp.content.iter_chunked(chunk_size):
                     await downstream.write(chunk)
                 await downstream.write_eof()
-                report(upstream_resp.status)
+                example_ref = None
+                if request.method == "GET" and raw_path == path == "/api/demo-error" and upstream_status == 500 and decision == "allow":
+                    example_ref = _starter_error_reference(CLIENT_ID, manifest, svc, upstream_resp.headers, response_connection_tokens)
+                report(upstream_resp.status, example_ref=example_ref, from_app=True)
                 return downstream
         except ExternalBindingError:
             ctx["decision_reason"] = "external_target_unverified"
@@ -6723,6 +7102,8 @@ def run_payload_process_mode(zip_bytes, manifest):
             "started_at": time.time(),
         }
         if _start_service_process(name, runtime, start, cwd, env) is None:
+            if name in _runtime_unavailable_notified:
+                raise MissingServiceProgram(_runtime_unavailable_notified[name])
             raise RuntimeError(f"Required service {name} failed to start")
 
     gateway = manifest.get("gateway") if isinstance(manifest.get("gateway"), dict) else {}
@@ -6954,7 +7335,9 @@ def main():
                 _enter_workspace_locked_idle(locked_exc)
                 continue
             except Exception as hb_exc:
-                _set_control_plane_status(False, str(hb_exc))
+                detail = str(hb_exc)
+                safe = re.fullmatch(r"Heartbeat (?:rejected|response unverified) \(HTTP [0-9]{3}\)", detail)
+                _set_control_plane_status(False, detail if safe else type(hb_exc).__name__)
 
             if _payload_thread == "RECOVERY_BLOCKED":
                 # Stay reachable, keep reporting the latched fault, and allow a
@@ -6968,7 +7351,7 @@ def main():
                 except WorkspaceLocked as locked_exc:
                     _enter_workspace_locked_idle(locked_exc)
                 except Exception as exc:
-                    _set_control_plane_status(False, str(exc))
+                    report_error(_redact_runtime_log_message(str(exc)), label="[PAYLOAD_RECOVERY]")
                 time.sleep(INTERVAL)
                 continue
 
@@ -6997,7 +7380,7 @@ def main():
                             _activate_last_known_good_after_candidate_failure(failed_hash)
                         except Exception as _rollback_exc:
                             report_exception(traceback.format_exc(), label="[PAYLOAD_RECONCILE_ROLLBACK_FAILED]")
-                        _set_control_plane_status(False, f"reconcile failed: {_rec_exc}")
+                        report_error("Application reconciliation failed. Check runtime recovery.", label="[PAYLOAD_RECONCILE]")
                         time.sleep(min(INTERVAL, 5))
                         continue
 
@@ -7005,14 +7388,14 @@ def main():
                 recovery_attempts_before = int(_runtime_recovery.get("attempts", 0))
                 try:
                     data = fetch_payload()
-                    _set_control_plane_status(True, "payload fetched")
                     run_payload_package(data)
                     _activate_staged_payload_identity(data)
                 except WorkspaceLocked as locked_exc:
                     _enter_workspace_locked_idle(locked_exc)
                     continue
                 except Exception as fetch_exc:
-                    _set_control_plane_status(False, str(fetch_exc))
+                    if int(_runtime_recovery.get("attempts", 0)) == recovery_attempts_before:
+                        report_error(_redact_runtime_log_message(str(fetch_exc)), label="[PAYLOAD_DELIVERY]")
                     failure_count = _record_payload_failure()
                     if _runtime_recovery:
                         if int(_runtime_recovery.get("attempts", 0)) == recovery_attempts_before:

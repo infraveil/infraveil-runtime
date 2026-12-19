@@ -1368,17 +1368,28 @@ def _ensure_unpublished_pip(home, directory, venv_python, env):
         "def canonical(p): return os.path.normcase(os.path.realpath(p))\n"
         "if canonical(sys.prefix) != canonical(sys.argv[1]) or sys.prefix == sys.base_prefix: sys.exit(4)\n"
         "if importlib.util.find_spec('pip') is None: sys.exit(3)\n"
+        "try:\n"
+        "    if importlib.util.find_spec('pip.__main__') is None: sys.exit(3)\n"
+        "except (ImportError, ValueError): sys.exit(3)\n"
     )
     result = subprocess.run([venv_python, "-I", "-c", probe, directory], cwd=home, env=env, timeout=30, check=False)
-    if result.returncode == 0:
-        return
-    if result.returncode != 3:
+    if result.returncode not in (0, 3):
         raise RuntimeError("The setup interpreter does not identify this private virtual environment.")
-    seeded = subprocess.run([venv_python, "-I", "-m", "ensurepip", "--default-pip"],
-                            cwd=home, env=env, timeout=120, check=False)
-    if seeded.returncode:
-        raise RuntimeError("Could not prepare pip in the private setup environment. Install your Python venv package "
-                           "and get a fresh setup command. On Ubuntu or Debian the package is python3-venv.")
+    if result.returncode == 3:
+        seeded = subprocess.run([venv_python, "-I", "-m", "ensurepip", "--default-pip"],
+                                cwd=home, env=env, timeout=120, check=False)
+        if seeded.returncode:
+            raise RuntimeError("Could not prepare pip in the private setup environment. Install your Python venv package "
+                               "and get a fresh setup command. On Ubuntu or Debian the package is python3-venv.")
+    # A partial installation can leave package metadata without a working CLI.
+    # Check it locally before attempting any dependency download.
+    try:
+        subprocess.check_call([venv_python, "-I", "-m", "pip", "--isolated", "--version"],
+                              cwd=home, env=env, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise RuntimeError("The private setup environment has an incomplete pip installation. "
+                           "Keep the release key and any running installation intact. Check your Python venv "
+                           "package and contact support before retrying this interrupted setup.") from exc
 
 
 def _prepare_runtime(home):
@@ -1399,7 +1410,9 @@ def _prepare_runtime(home):
         except FileExistsError:
             _assert_runtime_path(lock_path, directory=True)
             if time.monotonic() >= deadline:
-                raise RuntimeError("Managed runtime preparation is busy; review the private preparation lock before retrying")
+                raise RuntimeError("Managed runtime preparation is busy. Wait for the other setup to finish before "
+                                   "requesting a fresh command. If no setup is running, have the server owner "
+                                   "check the private preparation lock before retrying.")
             time.sleep(0.1)
     try:
         marker = _runtime_marker(home)
@@ -1898,8 +1911,14 @@ def _read_selected_releases(config, token, public_key):
 
 
 def _confirm_named_release_set(snapshot):
+    import re
     required = set(snapshot["required"])
     components = [component for component in snapshot["components"] if component[4] in required]
+    # Sort only this display copy. Keep the exact reviewed snapshot intact.
+    components.sort(key=lambda item: (
+        tuple((1, len(part.lstrip("0")), part.lstrip("0")) if part.isdecimal() else (0, part.casefold())
+              for part in re.split(r"([0-9]+)", item[2])),
+        item[0] != "Application release", item[0], item[1]))
     print(_col(f"\nRelease review for {snapshot['host_name']}", "b"))
     for index, (kind, _identity, name, version, _digest) in enumerate(components, 1):
         version_text = f" — version {version}" if version and kind != "Application release" else ""

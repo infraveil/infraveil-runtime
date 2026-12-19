@@ -1,4 +1,5 @@
 const http = require("http");
+const { randomBytes } = require("crypto");
 const fs = require("fs");
 const path = require("path");
 
@@ -179,6 +180,7 @@ const users = [
 
 async function handleRequest(req, res) {
   let url;
+  let exampleRef;
   const ip = req.socket.remoteAddress || "unknown";
 
   try {
@@ -277,6 +279,8 @@ async function handleRequest(req, res) {
     if (url.pathname === "/api/demo-error" && req.method === "GET") {
       const err = new Error("Intentional demo failure from /api/demo-error");
       err.code = "INFRAVEIL_DEMO_ERROR";
+      // Per invocation, independent of the caller, URL parameters and headers.
+      exampleRef = "v1." + randomBytes(16).toString("hex");
       throw err;
     }
 
@@ -284,13 +288,14 @@ async function handleRequest(req, res) {
   } catch (err) {
     const requestPath = url ? url.pathname : "";
     logEvent({ runtime: "node", level: "error", message: err.message, path: requestPath });
-    console.error(`[DEMO_ERROR] ${err.stack || err.message}`);
+    const output = err.stack || err.message;
+    console.error(`[DEMO_ERROR] ${exampleRef ? output.replace(/^[^\r\n]*/, line => line + " [demo-ref:" + exampleRef + "]") : output}`);
     return send(res, 500, {
       error: "demo_api_error",
       code: err.code || "DEMO_API_ERROR",
       message: err.message,
       path: requestPath
-    });
+    }, exampleRef ? { "X-Demo-Error-Ref": exampleRef } : {});
   }
 }
 
