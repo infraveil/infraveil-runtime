@@ -6245,6 +6245,15 @@ def _run_aiohttp_gateway(
                 report(502)
                 close_body_spool()
                 return web.Response(status=502, text="External route target is not approved.")
+            # Only the authenticated portal edge may select this fixed HTTP Host.
+            # Keep the verified loopback destination and the browser's Origin.
+            if (nginx_identity and trusted_edge and not is_websocket
+                    and (path == "/admin" or path.startswith("/admin/"))
+                    and selected.get("name") == "infraveil-control-plane"
+                    and selected.get("unit") == "infraveil-api.service" and port == 5000
+                    and request.headers.getall("Host", []) == ["portal.infraveil.com"]
+                    and request.headers.getall("X-Forwarded-Proto", []) == ["https"]):
+                headers["Host"] = "portal.infraveil.com"
         if not svc or not port:
             ctx["decision_reason"] = "route_target_missing"
             report(502)
