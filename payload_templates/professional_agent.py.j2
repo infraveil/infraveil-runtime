@@ -1430,6 +1430,8 @@ def heartbeat():
             "health_failures": _service_health_failures.get(name, 0),
             "manager": "agent",
             "instance": getattr(proc, "_iv_instance", "") if proc is not None and proc.poll() is None else "",
+            **({"starter_isolation": _starter_isolation_observation(name, proc)}
+               if name in globals().get('_starter_isolation_states', {}) else {}),
         }
         for name in list(_service_specs)
         for proc in [_service_processes.get(name)]
@@ -1460,6 +1462,7 @@ def heartbeat():
         "gateway_alive": bool(_gateway_thread and getattr(_gateway_thread, "is_alive", lambda: False)()),
         "recovery": dict(_runtime_recovery),
         "port_allocation": _agent_runtime_ports.snapshot(),
+        **(_starter_check_report() if globals().get('_starter_observation') is not None else {}),
         "manifest": _current_manifest_summary,
         "payload_detached_ok": _payload_detached_ok,
         "payload_detached_note": _payload_detached_note,
@@ -4913,6 +4916,227 @@ def _find_unique_workspace_file(workspace, filename):
 def _resolve_service_layout(svc, workspace, cwd, start, runtime):
     return _agent_service_planner.resolve_layout(svc, workspace, cwd, start, runtime)
 
+_starter_isolation_states = {}
+_starter_isolation_required = set()
+_starter_bwrap_capabilities = {}
+_STARTER_ISOLATION_SOURCES = {
+    '9a332a5fb00e4ae383c616573a40b986d23bd440750f04bc6d9d2c82c8bd864d',
+    '80d5a3a741d36451e33902cc9f7792a1e4a85bdce540480e2f118dfd4e22f74e',
+}
+
+
+def _starter_bwrap_supported():
+    """Bounded, cached public feature discovery of the fixed system binary."""
+    import selectors
+    info = os.stat('/usr/bin/bwrap', follow_symlinks=False)
+    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    if identity in _starter_bwrap_capabilities:
+        return _starter_bwrap_capabilities[identity]
+    required = ('--ro-bind-data', '--bind-fd', '--remount-ro', '--cap-drop',
+                '--die-with-parent', '--unshare-user', '--unshare-pid',
+                '--unshare-net', '--unshare-ipc', '--unshare-uts', '--tmpfs')
+    process = subprocess.Popen(['/usr/bin/bwrap', '--help'], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True,
+        env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
+    output = bytearray()
+    valid = False
+    try:
+        os.set_blocking(process.stdout.fileno(), False)
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                if not selector.select(min(0.1, max(0, deadline - time.monotonic()))):
+                    continue
+                chunk = os.read(process.stdout.fileno(), 4096)
+                if not chunk:
+                    process.wait(timeout=max(0.01, deadline-time.monotonic()))
+                    valid = process.returncode == 0 and all(flag.encode() in output for flag in required)
+                    break
+                if len(output) + len(chunk) > 65536:
+                    break
+                output.extend(chunk)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=2)
+        process.stdout.close()
+    _starter_bwrap_capabilities.clear()
+    _starter_bwrap_capabilities[identity] = valid
+    return valid
+
+
+def _starter_isolation_plan(name, runtime, parts, cwd, env, listener):
+    """Only the shipped connected-evaluation starter is admitted to this profile.
+
+    This is Linux process isolation, sharing the host kernel. Missing host tools
+    leave normal operation available; an admitted sandbox never retries outside it.
+    """
+    import hashlib
+    import stat
+    if not re.fullmatch(r'demo-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', str(CLIENT_ID)):
+        return None
+    result = {'version': 1, 'profile': 'linux-starter-bwrap-v1', 'vm': False,
+              'state': 'unavailable', 'reason_code': 'starter_not_admitted'}
+    _starter_isolation_states[name] = result
+    if (runtime != 'node' or parts != ['node', 'server.js'] or listener is None
+            or _agent_runtime_ports.snapshot().get('mode') != 'automatic'):
+        return None
+    def digest(path):
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 1000000:
+                raise ValueError('Invalid starter input')
+            raw = os.read(fd, 1000001)
+            return hashlib.sha256(raw.replace(b'\r\n', b'\n')).hexdigest(), raw
+        finally:
+            os.close(fd)
+    try:
+        source_hash, source_bytes = digest(os.path.join(cwd, 'server.js'))
+        package_hash, package_bytes = digest(os.path.join(cwd, 'package.json'))
+        if (source_hash not in _STARTER_ISOLATION_SOURCES
+                or package_hash != '463decbbc6ba6c49d5a33eb455f315b10a70c946a2a43cda447e8c0e556ddf48'):
+            return None
+        result['source_sha256'] = source_hash
+    except (OSError, ValueError):
+        return None
+    result['reason_code'] = 'linux_required'
+    if not sys.platform.startswith('linux'):
+        return None
+    result['reason_code'] = 'bwrap_unavailable'
+    if not os.path.isfile('/usr/bin/bwrap') or not os.access('/usr/bin/bwrap', os.X_OK):
+        return None
+    result['reason_code'] = 'bwrap_unsupported'
+    try:
+        if not _starter_bwrap_supported():
+            return None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    result['reason_code'] = 'system_node_unavailable'
+    if os.path.realpath(shutil.which('node', path=env.get('PATH')) or '') != os.path.realpath('/usr/bin/node'):
+        return None
+    data = os.path.realpath(os.path.join(cwd, 'data'))
+    root = os.path.realpath(_persistent_root())
+    # The signed persistence owner maps data into its own bounded root. A caller
+    # cannot use this profile to expose another host directory through a symlink.
+    if not _is_within(root, data) or data == root or not os.path.isdir(data):
+        result['reason_code'] = 'persistent_data_unavailable'
+        return None
+    import fcntl
+    sealed = []
+    try:
+        for label, content in (('starter-source', source_bytes), ('starter-package', package_bytes)):
+            fd = os.memfd_create(label, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+            sealed.append(fd)
+            with os.fdopen(os.dup(fd), 'wb') as stream:
+                stream.write(content)
+            os.lseek(fd, 0, os.SEEK_SET)
+            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+        data_fd = os.open(data, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        sealed.append(data_fd)
+    except Exception:
+        for fd in sealed:
+            os.close(fd)
+        raise RuntimeError('Could not pin the signed starter source') from None
+    args = ['/usr/bin/bwrap', '--die-with-parent', '--unshare-user', '--unshare-pid',
+            '--unshare-net', '--unshare-ipc', '--unshare-uts', '--cap-drop', 'ALL',
+            '--hostname', 'infraveil-starter', '--dir', '/usr', '--dir', '/usr/bin',
+            '--ro-bind', '/usr/bin/node', '/usr/bin/node', '--ro-bind', '/usr/lib', '/usr/lib']
+    for path in ('/lib', '/lib64'):
+        if os.path.exists(path):
+            args += ['--ro-bind', path, path]
+    if os.path.isdir('/usr/share/nodejs'):
+        args += ['--dir', '/usr/share', '--ro-bind', '/usr/share/nodejs', '/usr/share/nodejs']
+    args += ['--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
+             '--dir', '/etc', '--tmpfs', '/app', '--dir', '/app/data',
+             '--ro-bind-data', str(sealed[0]), '/app/server.js',
+             '--ro-bind-data', str(sealed[1]), '/app/package.json',
+             '--bind-fd', str(data_fd), '/app/data', '--remount-ro', '/app', '--remount-ro', '/',
+             '--chdir', '/app', '--', '/usr/bin/node', '/app/server.js']
+    clean = {'PATH': '/usr/bin:/bin', 'HOME': '/tmp', 'TMPDIR': '/tmp',
+             'LANG': 'C.UTF-8', 'NODE_ENV': 'production', 'OPENSSL_CONF': '/dev/null',
+             'PORT': str(listener.getsockname()[1]), 'INFRAVEIL_LISTEN_FD': str(listener.fileno()),
+             'INFRAVEIL_SERVICE_INSTANCE': env['INFRAVEIL_SERVICE_INSTANCE']}
+    # Bubblewrap preserves the socket's exact descriptor number. Its data-bind
+    # options consume the sealed source and pinned data-directory descriptors. Popen closes all other
+    # host descriptors; no preexec_fn runs in this multithreaded agent.
+    result.update(state='pending', reason_code='awaiting_host_observation')
+    return {'args': args,
+            'env': clean, 'cwd': '/', 'sealed_fds': sealed, 'data': data}
+
+
+def _starter_isolation_observation(name, proc):
+    """Re-read the live Node child, fencing PID reuse and stale supervisor state."""
+    baseline = _starter_isolation_states.get(name)
+    if baseline is None:
+        return None
+    result = dict(baseline)
+    result['observed_at'] = time.time()
+    plan = getattr(proc, '_iv_starter_isolation', None) if proc else None
+    if not plan:
+        return result
+    result.update(state='failed', reason_code='live_child_unverified', supervisor_pid=proc.pid)
+    try:
+        import psutil
+        if proc.poll() is not None:
+            result['reason_code'] = 'sandbox_exited'
+            return result
+        candidates = psutil.Process(proc.pid).children(recursive=True)
+        matches = []
+        for child in candidates:
+            try:
+                if (child.exe() == os.path.realpath('/usr/bin/node')
+                        and child.cmdline() == ['/usr/bin/node', '/app/server.js']
+                        and child.environ().get('INFRAVEIL_SERVICE_INSTANCE') == proc._iv_instance
+                        and os.getpgid(child.pid) == proc.pid):
+                    matches.append(child.pid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, ProcessLookupError):
+                continue
+        if len(matches) != 1:
+            return result
+        pid = matches[0]
+        base = '/proc/' + str(pid)
+        def read(path):
+            with open(path, encoding='utf-8') as stream:
+                return stream.read(262144)
+        def stamp():
+            return read(base + '/stat').rsplit(')', 1)[1].split()[19]
+        start_ticks = stamp()
+        pinned = getattr(proc, '_iv_starter_node_identity', None)
+        if pinned is not None and pinned != (pid, start_ticks):
+            result['reason_code'] = 'node_identity_changed'
+            return result
+        status = dict(line.split(':', 1) for line in read(base + '/status').splitlines() if ':' in line)
+        mounts = [line.split() for line in read(base + '/mountinfo').splitlines()]
+        def mounted(path, mode):
+            return any(len(row) > 6 and row[4] == path and mode in row[5].split(',') for row in mounts)
+        flags = {key + '_namespace': os.readlink(base + '/ns/' + ns) != os.readlink('/proc/self/ns/' + ns)
+                 for key, ns in (('pid', 'pid'), ('mount', 'mnt'), ('ipc', 'ipc'), ('network', 'net'), ('user', 'user'))}
+        flags.update(no_new_privs=status.get('NoNewPrivs', '').strip() == '1',
+                     capabilities_dropped=all(int(status.get(key, '-1').strip(), 16) == 0
+                                              for key in ('CapEff', 'CapPrm', 'CapBnd', 'CapAmb')),
+                     source_read_only=mounted('/app/server.js', 'ro') and mounted('/app/package.json', 'ro'),
+                     data_only_writable=mounted('/app/data', 'rw') and mounted('/app', 'ro') and mounted('/', 'ro'),
+                     private_tmp=any(row[4] == '/tmp' and 'tmpfs' in row for row in mounts),
+                     host_paths_hidden=all(row[4] in {'/', '/usr', '/usr/bin', '/usr/bin/node', '/usr/lib',
+                         '/usr/share', '/usr/share/nodejs', '/lib', '/lib64', '/tmp', '/etc', '/app',
+                         '/app/server.js', '/app/package.json', '/app/data', '/proc', '/dev'}
+                         or row[4].startswith(('/proc/', '/dev/')) for row in mounts),
+                     listener_fd_inherited=os.readlink(base + '/fd/' + str(plan['listener_fd'])) == os.readlink('/proc/self/fd/' + str(plan['listener_fd'])))
+        if stamp() != start_ticks or proc.poll() is not None:
+            return result
+        proc._iv_starter_node_identity = (pid, start_ticks)
+        result.update(flags, node_pid=pid, node_start_ticks=start_ticks)
+        if all(flags.values()):
+            result.update(state='verified', reason_code='host_observed')
+        return result
+    except Exception:
+        # A denied /proc read is missing evidence, never a healthy heartbeat
+        # failure or permission to manufacture a verified observation.
+        return result
+
+
 def _start_service_process(name, runtime, start, cwd, env):
     start = _normalize_service_command(runtime, start)
     report_log(f"[INFO] Starting process service [{name}] runtime={runtime}")
@@ -4989,9 +5213,38 @@ def _start_service_process(name, runtime, start, cwd, env):
         if listener is not None:
             popen_kwargs["pass_fds"] = (listener.fileno(),)
 
+    # Do not change the process, environment or transport of non-demo services.
+    isolation = None
+    if str(globals().get('CLIENT_ID', '')).startswith('demo-'):
+        try:
+            isolation = _starter_isolation_plan(name, runtime, start_parts, cwd, env, listener)
+        except Exception:
+            _starter_isolation_required.add(name)
+            _starter_isolation_states.setdefault(name, {'version': 1, 'profile': 'linux-starter-bwrap-v1', 'vm': False}).update(
+                state='failed', reason_code='sandbox_preparation_failed')
+            report_log(f"[ERROR] Service [{name}]: starter isolation preparation failed; unsafe fallback refused.")
+            return None
+        # A running Node process is not an HTTP success. Only the supplied,
+        # hash-checked demo service has a guaranteed local /health endpoint.
+        admitted = _starter_isolation_states.get(name) or {}
+        if (admitted.get('source_sha256') in _STARTER_ISOLATION_SOURCES and listener is not None
+                and name in _service_health_specs and not _service_health_specs[name].get('health')):
+            _service_health_specs[name]['health'] = '/health'
+        if isolation is None and name in _starter_isolation_required:
+            _starter_isolation_states[name].update(state='failed', reason_code='sandbox_readmission_failed')
+            report_log(f"[ERROR] Service [{name}]: starter isolation prerequisites changed; unsafe fallback refused.")
+            return None
+    if isolation is not None:
+        _starter_isolation_required.add(name)
+        popen_kwargs.update({key: isolation[key] for key in ('args', 'env', 'cwd')})
+        popen_kwargs['stdin'] = subprocess.DEVNULL
+        popen_kwargs['pass_fds'] = (listener.fileno(), *isolation['sealed_fds'])
+
     try:
         proc = subprocess.Popen(**popen_kwargs)
         proc._iv_instance = instance
+        if isolation is not None:
+            proc._iv_starter_isolation = {**isolation, 'listener_fd': listener.fileno()}
         _service_processes[name] = proc
         _service_health_failures[name] = 0
         _service_health_observed_at[name] = 0.0
@@ -5001,13 +5254,22 @@ def _start_service_process(name, runtime, start, cwd, env):
         threading.Thread(target=_watch_service_process, args=(name, runtime, proc, generation), daemon=True).start()
         return proc
     except FileNotFoundError as exc:
+        if isolation is not None:
+            _starter_isolation_states[name].update(state='failed', reason_code='sandbox_launch_failed')
+            return None
         if exc.filename != cwd:
             return missing_program()
         report_log(f"[ERROR] Service [{name}]: The service working directory is missing. Check the package layout.")
         return None
     except Exception as e:
+        if isolation is not None:
+            _starter_isolation_states[name].update(state='failed', reason_code='sandbox_launch_failed')
         report_log(f"[ERROR] Failed to start service [{name}] ({type(e).__name__}). Check its start command and file permissions.")
         return None
+    finally:
+        if isolation is not None:
+            for fd in isolation['sealed_fds']:
+                os.close(fd)
 
 def _restart_managed_application(offer):
     """Replace the reviewed native process group using its existing launch spec."""
@@ -5869,6 +6131,128 @@ def _starter_error_reference(client_id, manifest, svc, headers, connection_token
     return None
 
 
+# Probe the exact local starter listener, never an operator URL. A deployment
+# gets one route check per service instance. Polling the UI issues no requests
+# to the hosted application. Unsafe handlers have a side-effect-free preflight.
+_STARTER_READS = (
+    '/api/status', '/health', '/', '/api/data', '/api/products', '/api/users',
+    '/api/headers', '/api/slow?ms=50',
+)
+_STARTER_PREFLIGHTS = ('/api/orders', '/api/auth/login', '/api/demo-error')
+_starter_observation = None
+
+
+def _starter_check_report():
+    checked = _starter_observation
+    if checked is None:
+        return {}
+    generation, name, process, evidence = checked
+    if (generation != _service_generation or _service_processes.get(name) is not process
+            or process.poll() is not None or evidence['instance'] != getattr(process, '_iv_instance', None)):
+        return {}
+    return {'starter_checks': evidence}
+
+
+def _starter_check_target(manifest, listen, listener):
+    services = manifest.get('services') or []
+    if (not re.fullmatch(r'demo-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}', str(globals().get('CLIENT_ID', '')))
+            or manifest.get('version') != 1 or manifest.get('mode') != 'process'
+            or manifest.get('port_allocation') != {'mode': 'automatic'}
+            or len(services) != 1 or not isinstance(services[0], dict) or listener is None):
+        return
+    svc = services[0]
+    name = svc.get('name')
+    if (not isinstance(name, str) or not re.fullmatch(r'starter-api(?:-[1-9][0-9]{0,2})?', name)
+            or manifest.get('routes') != [{'path': '/*', 'service': name}]
+            or svc.get('runtime') != 'node' or svc.get('entrypoint') != 'server.js'
+            or svc.get('start') != 'node server.js' or svc.get('socket_activation') is not True
+            or not isinstance(listen, int) or not 1024 <= listen <= 65535):
+        return
+    try:
+        bound = listener.getsockname()
+        target = _agent_runtime_ports.listener('service:' + name)
+        if (listener is not _agent_runtime_ports.listener('gateway')
+                or bound[0] not in {'0.0.0.0', '127.0.0.1'} or bound[1] != listen
+                or target is None or target.getsockname() != ('127.0.0.1', svc.get('port'))):
+            return
+    except (AttributeError, OSError, ValueError):
+        return
+    admitted = _starter_isolation_states.get(name) or {}
+    if admitted.get('source_sha256') in _STARTER_ISOLATION_SOURCES:
+        return name
+
+
+async def _starter_check_once(session, port, method, path):
+    route = path.partition('?')[0]
+    outcome = {'path': route, 'method': method, 'status': 0, 'ok': False}
+    try:
+        async with session.request(method, 'http://127.0.0.1:' + str(port) + path,
+                                   allow_redirects=False) as reply:
+            outcome['status'] = reply.status
+            if reply.headers.get('X-Demo-Runtime') != 'node':
+                return outcome
+            if method == 'OPTIONS':
+                required = 'GET' if route == '/api/demo-error' else 'POST'
+                outcome['ok'] = reply.status == 204 and required in {
+                    v.strip() for v in reply.headers.get('Allow', '').split(',')}
+            elif reply.status == 200 and reply.content_type == 'application/json':
+                payload = bytearray()
+                async for chunk in reply.content.iter_chunked(4096):
+                    if len(payload) + len(chunk) > 32768:
+                        return outcome
+                    payload.extend(chunk)
+                obj = json.loads(payload)
+                if isinstance(obj, dict):
+                    if route in ('/', '/api/status', '/health'):
+                        outcome['ok'] = obj.get('service') == 'starter-api' and obj.get('status') == 'online'
+                    else:
+                        outcome['ok'] = obj.get('served_by') == 'starter-api'
+    except (OSError, asyncio.TimeoutError, ValueError, RuntimeError):
+        pass
+    return outcome
+
+
+async def _check_starter_routes(manifest, listen, listener, generation):
+    global _starter_observation
+    from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, ClientError, TCPConnector
+    previous = None
+    name = _starter_check_target(manifest, listen, listener)
+    if not name:
+        return
+
+    def current(proc):
+        return (not _shutdown and generation == _service_generation and _service_processes.get(name) is proc
+                and proc.poll() is None and _starter_check_target(manifest, listen, listener) == name)
+
+    while not _shutdown and generation == _service_generation:
+        proc = _service_processes.get(name)
+        if (proc is not None and proc is not previous and current(proc) and _service_health_observed(name)
+                and not _service_health_failures.get(name) and getattr(proc, '_iv_instance', None)):
+            previous = proc
+            checks = []
+            async with ClientSession(timeout=ClientTimeout(total=3, connect=1),
+                    headers={'User-Agent': 'Infraveil-Starter-Check/1', 'Accept': 'application/json'},
+                    trust_env=False, auto_decompress=False, cookie_jar=DummyCookieJar(),
+                    connector=TCPConnector(limit=1, force_close=True)) as http:
+                for path in _STARTER_READS + _STARTER_PREFLIGHTS:
+                    if not current(proc):
+                        break
+                    method = 'GET' if path in _STARTER_READS else 'OPTIONS'
+                    try:
+                        item = await _starter_check_once(http, listen, method, path)
+                    except ClientError:
+                        item = {'path': path.partition('?')[0], 'method': method, 'status': 0, 'ok': False}
+                    checks.append(item)
+                    await asyncio.sleep(0.12)
+            if current(proc) and len(checks) == len(_STARTER_READS) + len(_STARTER_PREFLIGHTS):
+                report = {'version': 1, 'service': name, 'gateway_port': listen, 'checked_at': time.time(),
+                          'instance': proc._iv_instance, 'checks': checks}
+                _starter_observation = (generation, name, proc, report)
+                report_log('[STARTER_CHECK] %s of %s route checks passed through the local gateway.' %
+                           (sum(item['ok'] for item in checks), len(checks)))
+        await asyncio.sleep(1.0)
+
+
 def _run_aiohttp_gateway(
     manifest,
     listen,
@@ -6435,6 +6819,10 @@ def _run_aiohttp_gateway(
         loop.run_until_complete(runner.setup())
         site = web.SockSite(runner, listen_socket) if listen_socket is not None else web.TCPSite(runner, bind_host, listen, reuse_address=True)
         loop.run_until_complete(site.start())
+        # The gateway owns this task and cancels it with this listener generation.
+        if (listen_socket is not None and str(globals().get("CLIENT_ID", "")).startswith("demo-")
+                and _starter_check_target(manifest, listen, listen_socket)):
+            starter_check = loop.create_task(_check_starter_routes(manifest, listen, listen_socket, generation))
         if ready_event is not None:
             ready_event.set()
         report_log(f"[INFO] Infraveil async runtime gateway listening on {bind_host}:{listen} with aiohttp streaming proxy.")

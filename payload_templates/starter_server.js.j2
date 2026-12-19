@@ -191,6 +191,13 @@ async function handleRequest(req, res) {
       return send(res, 400, { error: "invalid_request_target" });
     }
     logEvent({ runtime: "node", method: req.method, path: url.pathname, ip });
+    // The bounded demo check may inspect a route without submitting an order,
+    // authenticating, or exercising the intentional exception handler.
+    if (req.method === "OPTIONS" && ["/api/orders", "/api/auth/login", "/api/demo-error"].includes(url.pathname)) {
+      const method = url.pathname === "/api/demo-error" ? "GET" : "POST";
+      res.writeHead(204, { Allow: method + ", OPTIONS", "X-Demo-Runtime": "node", "Cache-Control": "no-store" });
+      return res.end();
+    }
     if ((url.pathname === "/" || url.pathname === "/health") && req.method === "GET") {
       return send(res, 200, {
         service: "starter-api",
