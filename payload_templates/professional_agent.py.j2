@@ -5527,9 +5527,32 @@ def _run_aiohttp_gateway(
         report_log(f"[INFO] External gateway startup policy gate satisfied by {policy_source}.")
     from aiohttp import web, ClientSession, ClientTimeout, WSMsgType, TCPConnector, DummyCookieJar
     global _GATEWAY_EDGE_SECRET
-    _GATEWAY_EDGE_SECRET = edge_secret
-
     gateway = manifest.get("gateway") if isinstance(manifest.get("gateway"), dict) else {}
+    nginx_identity = gateway.get("client_identity") == "nginx-credential-v2"
+    if nginx_identity and (manifest.get("mode") != "external-process"
+                           or bind_host != "127.0.0.1"
+                           or not re.fullmatch(r"[0-9a-f]{64}", edge_secret or "")):
+        raise RuntimeError("Missing authenticated external gateway binding")
+    # Keep the internal credential local to this listener. A managed Caddy
+    # generation must never authenticate requests with the Nginx credential.
+    _GATEWAY_EDGE_SECRET = None if nginx_identity else edge_secret
+
+    def nginx_client(request):
+        peer = request.remote or ""
+        tokens = request.headers.getall("X-Infraveil-Edge", [])
+        values = request.headers.getall("X-Forwarded-For", [])
+        if (peer != "127.0.0.1" or len(tokens) != 1 or len(values) != 1
+                or not tokens[0].isascii() or not hmac.compare_digest(tokens[0], edge_secret)):
+            return peer, False
+        # Nginx overwrites this with one resolved $remote_addr. Do not process
+        # CF-Connecting-IP a second time, even when the value is a CF address.
+        value = values[0].strip()
+        if "%" in value or not _is_valid_public_ip(value):
+            return peer, False
+        address = ipaddress.ip_address(value)
+        if not address.is_global:
+            return peer, False
+        return str(address), True
     mcp_auth_check_url = _gateway_mcp_auth_check_url(gateway)
     client_timeout = ClientTimeout(
         total=None,
@@ -5613,11 +5636,22 @@ def _run_aiohttp_gateway(
             response.force_close()
             return response
         path_query = path + (("?" + request.query_string) if request.query_string else "")
-        ip = _aiohttp_request_ip(request)
-        country = _aiohttp_request_country(request)
         ua = request.headers.get("User-Agent", "")
         headers = _header_items_without_hop_by_hop(request.headers)
-        trusted_edge = _request_from_trusted_edge(request)
+        if nginx_identity:
+            ip, trusted_edge = nginx_client(request)
+            country = ""
+            # Strip case and underscore variants before constructing the only
+            # identity passed to WSGI, for both HTTP and WebSocket forwarding.
+            headers = {key: value for key, value in headers.items()
+                       if key.lower().replace("_", "-") not in {
+                           "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+                           "x-real-ip", "cf-connecting-ip", "cf-ipcountry", "forwarded",
+                           "true-client-ip", "x-infraveil-edge"}}
+        else:
+            ip = _aiohttp_request_ip(request)
+            country = _aiohttp_request_country(request)
+            trusted_edge = _request_from_trusted_edge(request)
         headers["X-Forwarded-For"] = ip
         headers["X-Forwarded-Proto"] = request.headers.get("X-Forwarded-Proto", request.scheme) if trusted_edge else request.scheme
         headers["X-Forwarded-Host"] = request.headers.get("Host", "")
@@ -6448,6 +6482,54 @@ def _run_caddy_gateway(
     finally:
         _stop_gateway_process()
 
+def _external_edge_credential(manifest):
+    gateway = manifest.get("gateway")
+    if not isinstance(gateway, dict) or "client_identity" not in gateway:
+        return None
+    if (gateway["client_identity"] != "nginx-credential-v2"
+            or manifest.get("mode") != "external-process"
+            or gateway.get("enabled") is not True or gateway.get("engine") != "aiohttp"
+            or gateway.get("bind_host") != "127.0.0.1"
+            or gateway.get("listen") != 18443):
+        raise RuntimeError("Unsupported external gateway identity contract")
+    # Fixed systemd credential. Never accept a path, key or environment variable
+    # from the workload. Check before interrupting the previous generation.
+    import stat
+    import struct
+    path = "/run/credentials/infraveil-dogfood-launcher.service/nginx-edge"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            uid = os.geteuid()
+            mode = stat.S_IMODE(info.st_mode)
+            if (not uid or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1 or info.st_size != 64):
+                raise RuntimeError("Untrusted external gateway credential")
+            if info.st_uid == info.st_gid == 0 and mode == 0o440:
+                # Linux exposes the ACL mask in the group mode bits. Permit
+                # exactly the owner and this named service UID, never the
+                # group, another user or a plain group-readable file.
+                unset = 0xffffffff
+                acl = struct.pack("<I", 2) + b"".join(
+                    struct.pack("<HHI", tag, access, identity)
+                    for tag, access, identity in (
+                        (1, 4, unset), (2, 4, uid), (4, 0, unset),
+                        (16, 4, unset), (32, 0, unset)))
+                if os.getxattr(fd, "system.posix_acl_access") != acl:
+                    raise RuntimeError("Untrusted gateway credential ACL")
+            elif info.st_uid != uid or mode != 0o400:
+                raise RuntimeError("Untrusted external gateway credential")
+            value = os.read(fd, 65)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise RuntimeError("External gateway credential unavailable") from None
+    if not re.fullmatch(b"[0-9a-f]{64}", value):
+        raise RuntimeError("Invalid external gateway credential")
+    return value.decode("ascii")
+
+
 def run_external_process_mode(zip_bytes, manifest):
     global _payload_thread, _payload_mode, _gateway_thread, _shutdown
     global _service_processes, _service_specs, _service_restart_counts, _service_restart_windows
@@ -6468,6 +6550,7 @@ def run_external_process_mode(zip_bytes, manifest):
         approved_specs[name] = spec
     if not approved_specs:
         raise RuntimeError("External-process manifest requires at least one service")
+    edge_secret = _external_edge_credential(manifest)
 
     previous_gateway = _gateway_thread if hasattr(_gateway_thread, "is_alive") else None
     _payload_mode = "restarting"
@@ -6544,6 +6627,7 @@ def run_external_process_mode(zip_bytes, manifest):
                     listen,
                     generation,
                     bind_host=bind_host,
+                    edge_secret=edge_secret,
                     ready_event=gateway_ready,
                     require_runtime_policy=True,
                     policy_timeout=SECURITY_POLICY_STARTUP_TIMEOUT_SECONDS,
