@@ -6614,8 +6614,24 @@ def _run_aiohttp_gateway(
                 report(502)
                 close_body_spool()
                 return web.Response(status=502, text="External route target is not approved.")
+            # The host broker can lose an observation while an unrelated file
+            # descriptor closes. Only the authenticated portal can recheck its
+            # registered service once. No upstream connection has been made.
+            target = dict(selected)
             try:
-                binding_ok, _invocation, _reason = await verified_external_binding(selected)
+                binding_ok, _invocation, reason = await verified_external_binding(target)
+                if (not binding_ok and reason == "host-verifier-denied" and nginx_identity
+                        and trusted_edge and not is_websocket
+                        and target.get("name") == "infraveil-control-plane"
+                        and target.get("unit") == "infraveil-api.service"):
+                    await asyncio.sleep(0.05)
+                    if (not _shutdown and generation == _service_generation
+                            and _external_service_specs.get(target["name"]) == target):
+                        binding_ok, _invocation, reason = await verified_external_binding(target)
+                        if _shutdown or generation != _service_generation:
+                            binding_ok = False
+                if _external_service_specs.get(str(svc.get("name") or "")) != target:
+                    binding_ok = False
             except (asyncio.TimeoutError, OSError):
                 binding_ok = False
             if not binding_ok:
