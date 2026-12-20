@@ -4495,6 +4495,23 @@ def _external_service_binding(spec, connected_socket=None):
         return False, "", "host-verifier-unavailable"
 
 
+# The host admits two checks from this process. The gateway already
+# serializes its proofs. Health, journal and rollout work share the other
+# slot, including when a health poll overlaps a journal delivery retry.
+_background_proof_slot = threading.BoundedSemaphore(1)
+
+
+def _background_service_binding(spec, connected_socket=None):
+    if not _background_proof_slot.acquire(timeout=6.0):
+        return False, "", "host-verifier-capacity"
+    try:
+        if connected_socket is None:
+            return _external_service_binding(spec)
+        return _external_service_binding(spec, connected_socket)
+    finally:
+        _background_proof_slot.release()
+
+
 def _ack_external_journal_pending(name, pending_path, cursor_path, unit, invocation, *, spec=None, generation=None):
     if os.path.isfile(pending_path):
         try:
@@ -4528,7 +4545,7 @@ def _ack_external_journal_pending(name, pending_path, cursor_path, unit, invocat
         time.sleep(max(int(delay), 1 << attempt) + (uuid.uuid4().int % 251) / 1000.0)
         if _shutdown or generation != _service_generation:
             return False
-        bound, current, _ = _external_service_binding(spec)
+        bound, current, _ = _background_service_binding(spec)
         return (bound and current == invocation and spec.get("unit") == unit
                 and not _shutdown and generation == _service_generation)
 
@@ -4594,7 +4611,7 @@ def _external_service_health(spec):
         connected = socket.create_connection(
             ("127.0.0.1", spec["port"]), timeout=HTTP_CONNECT_TIMEOUT,
         )
-        approved, _invocation, reason = _external_service_binding(spec, connected)
+        approved, _invocation, reason = _background_service_binding(spec, connected)
         if not approved:
             return False, "identity:" + reason
         client = http.client.HTTPConnection(
@@ -4616,7 +4633,7 @@ def _external_service_health(spec):
 def _external_service_status(spec):
     import psutil
 
-    binding_ok, _invocation, binding_reason = _external_service_binding(spec)
+    binding_ok, _invocation, binding_reason = _background_service_binding(spec)
     properties = dict(_systemd_unit_properties(str(spec.get("unit") or "")))
     observed_invocation = properties.pop("invocation_id", "")
     pid = int(properties.get("pid") or 0)
@@ -4746,7 +4763,7 @@ def _tail_external_systemd_logs(name, spec, generation):
                                   "last_record_ts": 0, "last_ack_ts": 0, "pending_since": 0}
     backoff = 1.0
     while not _shutdown and generation == _service_generation:
-        binding_ok, invocation, _binding_reason = _external_service_binding(spec)
+        binding_ok, invocation, _binding_reason = _background_service_binding(spec)
         if not binding_ok:
             _journal_capture_failure(name)
             time.sleep(backoff)
@@ -4806,7 +4823,7 @@ def _tail_external_systemd_logs(name, spec, generation):
                             or str(record.get("_SYSTEMD_INVOCATION_ID") or "").lower() != invocation):
                         _journal_atomic_write(cursor_path, next_cursor.encode("utf-8"))
                         continue
-                    still_bound, current_invocation, _reason = _external_service_binding(spec)
+                    still_bound, current_invocation, _reason = _background_service_binding(spec)
                     if not still_bound or current_invocation != invocation:
                         raise RuntimeError("External journal identity changed")
                     _external_log_health[name]["last_record_ts"] = time.time()
@@ -6347,8 +6364,9 @@ def _run_aiohttp_gateway(
     websocket_messages_per_minute = max(1, min(100000, int(gateway.get("websocket_messages_per_minute") or 600)))
     body_read_timeout = max(1, min(120, int(gateway.get("body_read_timeout_seconds") or 30)))
     # The root verifier admits at most two active requests per agent process.
-    # Leave its other slot available to the independent health monitor.
+    # Health, journal capture and lifecycle work share the second slot.
     external_binding_slots = asyncio.Semaphore(1)
+    external_connect_slot = asyncio.Semaphore(1)
 
     async def verified_external_binding(spec, connected_socket=None):
         try:
@@ -6383,6 +6401,19 @@ def _run_aiohttp_gateway(
             if (req.proxy is not None or req.is_ssl() or req.url.scheme != "http"
                     or req.url.host != "127.0.0.1" or req.url.port != self.spec["port"]):
                 raise ExternalBindingError("External route target changed")
+            # Wait before opening a socket. Otherwise a burst opens up to
+            # sixteen idle connections while their proofs queue one by one.
+            # Release the slot before HTTP dispatch, including on cancellation.
+            try:
+                await asyncio.wait_for(external_connect_slot.acquire(), timeout=25)
+            except asyncio.TimeoutError:
+                raise ExternalBindingError("External connection verification queue timed out")
+            try:
+                return await self._connect_and_verify(req, traces, timeout)
+            finally:
+                external_connect_slot.release()
+
+        async def _connect_and_verify(self, req, traces, timeout):
             connection = await super().connect(req, traces, timeout)
             try:
                 transport = connection.transport
@@ -6396,9 +6427,14 @@ def _run_aiohttp_gateway(
                     # a bounded peer slot. Reprove the same held socket once;
                     # never send HTTP or WebSocket bytes on either refusal.
                     await asyncio.sleep(0.05)
-                    approved, _invocation, _reason = await verified_external_binding(self.spec, connected_socket)
+                    approved, _invocation, reason = await verified_external_binding(self.spec, connected_socket)
                 if not approved:
-                    raise ExternalBindingError("Connected external route target is unverified")
+                    code = reason if reason in {
+                        "host-verifier-denied", "host-verifier-capacity", "host-verifier-timeout",
+                        "host-verifier-untrusted", "host-verifier-response-invalid",
+                        "host-verifier-unavailable",
+                    } else "unverified"
+                    raise ExternalBindingError("Connected external route target is unverified (" + code + ")")
                 return connection
             except BaseException:
                 connection.close()
@@ -7367,7 +7403,7 @@ def run_external_process_mode(zip_bytes, manifest):
     approved_specs = {}
     for raw_service in manifest.get("services", []):
         spec = _validated_external_service_spec(raw_service)
-        binding_ok, _invocation, reason = _external_service_binding(spec)
+        binding_ok, _invocation, reason = _background_service_binding(spec)
         if not binding_ok:
             raise RuntimeError("External service requires current host approval: " + reason)
         name = spec["name"]
