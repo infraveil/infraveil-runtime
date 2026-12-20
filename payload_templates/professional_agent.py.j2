@@ -3962,7 +3962,7 @@ class AgentServiceSupervisor:
 
 Inert explicit ports preserve predecessor ordering, including uncertainty after a
 rename or deletion. JSON parsing retains the predecessor unbounded json.load.
-No journal follower, retry policy, process ownership or installation authority.
+An optional caller handles a busy response while this transaction owns the pending record.
 """
 import json
 
@@ -4034,7 +4034,7 @@ class AgentJournalCheckpoint:
                 self._effects.remove(tmp_path)
 
 
-    def _ack_journal_pending(self, name, pending_path, cursor_path):
+    def _ack_journal_pending(self, name, pending_path, cursor_path, *, retry_busy=None):
         if not self._effects.isfile(pending_path):
             return
         # A previous atomic rename may have succeeded just before directory fsync
@@ -4049,7 +4049,13 @@ class AgentJournalCheckpoint:
         # One durable record per follower bounds memory/disk and preserves the first
         # unacknowledged record across queue pressure, reconnect and agent crashes.
         try:
-            response = self._effects.signed_post_json("/agent/log", pending["payload"], timeout=10)
+            # Keep the pending file, delivery age and event ID unchanged during
+            # short admission delays. Each POST gets a fresh signed request.
+            for attempt in range(3):
+                response = self._effects.signed_post_json("/agent/log", pending["payload"], timeout=10)
+                if (getattr(response, "status_code", None) != 429 or attempt == 2
+                        or retry_busy is None or not retry_busy(response, attempt)):
+                    break
         except Exception:
             self._effects.record_delivery_observation(False)
             raise
@@ -4489,7 +4495,7 @@ def _external_service_binding(spec, connected_socket=None):
         return False, "", "host-verifier-unavailable"
 
 
-def _ack_external_journal_pending(name, pending_path, cursor_path, unit, invocation):
+def _ack_external_journal_pending(name, pending_path, cursor_path, unit, invocation, *, spec=None, generation=None):
     if os.path.isfile(pending_path):
         try:
             with open(pending_path, encoding="utf-8") as pending_file:
@@ -4500,7 +4506,33 @@ def _ack_external_journal_pending(name, pending_path, cursor_path, unit, invocat
             os.remove(pending_path)
             _journal_sync_directory(pending_path)
             raise ValueError("Journal pending record has no current approved unit invocation")
-    _ack_journal_pending(name, pending_path, cursor_path)
+
+    def retry_busy(response, attempt):
+        # Only a verified admission delay may pause this follower in place.
+        # Quota denials, unsigned replies and transport errors still fail closed.
+        if spec is None or generation is None or _shutdown or generation != _service_generation:
+            return False
+        try:
+            reply = response.json()
+            delay = str(response.headers.get("Retry-After", "1")).strip()
+        except (AttributeError, TypeError, ValueError):
+            return False
+        if (reply != {"error": "Machine request is busy", "retryable": True}
+                or reply.get("retryable") is not True or delay not in ("1", "2")):
+            return False
+        state = _external_log_health.setdefault(name, {})
+        state["busy_retries_total"] = state.get("busy_retries_total", 0) + 1
+        state["last_busy_ts"] = time.time()
+        _record_delivery_observation(False)
+        # Do not synchronize every follower on the same second.
+        time.sleep(max(int(delay), 1 << attempt) + (uuid.uuid4().int % 251) / 1000.0)
+        if _shutdown or generation != _service_generation:
+            return False
+        bound, current, _ = _external_service_binding(spec)
+        return (bound and current == invocation and spec.get("unit") == unit
+                and not _shutdown and generation == _service_generation)
+
+    _ack_journal_pending(name, pending_path, cursor_path, retry_busy=retry_busy)
 
 def _systemd_unit_properties(unit):
     if os.name == "nt" or not shutil.which("systemctl"):
@@ -4698,8 +4730,10 @@ def _journal_atomic_write(path, data):
     return _agent_journal_checkpoint._journal_atomic_write(path, data)
 
 
-def _ack_journal_pending(name, pending_path, cursor_path):
-    return _agent_journal_checkpoint._ack_journal_pending(name, pending_path, cursor_path)
+def _ack_journal_pending(name, pending_path, cursor_path, *, retry_busy=None):
+    return _agent_journal_checkpoint._ack_journal_pending(
+        name, pending_path, cursor_path, retry_busy=retry_busy,
+    )
 
 
 def _tail_external_systemd_logs(name, spec, generation):
@@ -4719,7 +4753,7 @@ def _tail_external_systemd_logs(name, spec, generation):
             backoff = min(30.0, backoff * 2.0)
             continue
         try:
-            _ack_external_journal_pending(name, pending_path, cursor_path, unit, invocation)
+            _ack_external_journal_pending(name, pending_path, cursor_path, unit, invocation, spec=spec, generation=generation)
         except Exception:
             _journal_capture_failure(name)
             time.sleep(backoff)
@@ -4794,7 +4828,7 @@ def _tail_external_systemd_logs(name, spec, generation):
                             "client_id": CLIENT_ID, "agent_id": AGENT_ID, "event_id": event_id,
                             "log": _bounded_agent_log(event)}}
                         _journal_atomic_write(pending_path, json.dumps(pending, separators=(",", ":")).encode("utf-8"))
-                        _ack_external_journal_pending(name, pending_path, cursor_path, unit, invocation)
+                        _ack_external_journal_pending(name, pending_path, cursor_path, unit, invocation, spec=spec, generation=generation)
                     else:
                         _journal_atomic_write(cursor_path, next_cursor.encode("utf-8"))
             if not _shutdown and generation == _service_generation:

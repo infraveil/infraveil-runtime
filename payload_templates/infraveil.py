@@ -1626,7 +1626,42 @@ def _scrub_bootstrap_token(paths, token):
             pass
 
 
+def _check_launcher_idle(config):
+    """Do not replace the current setup while a launcher still owns it."""
+    if os.name != "posix" or not config.get("launcher_file"):
+        return
+    import stat
+    base = os.path.dirname(os.path.abspath(config["launcher_file"]))
+    lock = os.path.join(base, ".infraveil", "launcher.lock")
+    try:
+        fd = os.open(lock, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise RuntimeError("Cannot read the launcher state. Check the installation directory and user.") from exc
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise RuntimeError("This launcher state belongs to a different installation or user.")
+        raw = stream.read(32).strip()
+    if not raw.isdigit() or not 0 < int(raw) <= 2147483647:
+        raise RuntimeError("Launcher state is incomplete. Check the original terminal before trying again.")
+    pid = int(raw)
+    try:
+        os.kill(pid, 0)  # Existence only. Never signal, replace or adopt a running process.
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        raise RuntimeError("Another user owns the recorded process. Ask the server owner to check this installation.")
+    raise RuntimeError(
+        f"This folder is already in use (PID {pid}). No second launcher was started. "
+        "For a connected server, return to Workloads. For releases, run python3 -I ./infraveil-control/infraveil.py --menu. "
+        "To replace this installation, stop its launcher in the original terminal with Ctrl+C or ask the service owner to stop it first."
+    )
+
+
 def guided_setup(home, config, source_script):
+    _check_launcher_idle(config)
     print(_col("\nINFRAVEIL TRUST CONSOLE — guided setup\n", "b"))
     print(f"Managed directory: {home}")
     token = BOOTSTRAP_TOKEN or os.environ.get("INFRAVEIL_BOOTSTRAP_TOKEN", "").strip()
@@ -1718,6 +1753,7 @@ def _verify_launcher(body, headers):
 
 
 def run_installed_launcher(home, config):
+    _check_launcher_idle(config)
     launcher_path = str(config.get("launcher_file") or "")
     if not launcher_path or not os.path.isfile(launcher_path):
         raise RuntimeError("The launcher is not installed on this machine. Download a fresh Trust Console from the dashboard first.")
@@ -1744,6 +1780,7 @@ def run_installed_launcher(home, config):
 
 
 def install_launcher(home, config, run_after=True):
+    _check_launcher_idle(config)
     token = str(config.get("pending_install_token") or "")
     expires_at = float(config.get("pending_install_expires_at") or 0)
     install_url = str(config.get("pending_install_url") or "")
@@ -1770,6 +1807,7 @@ def install_launcher(home, config, run_after=True):
     if source_hash != reviewed_hash or str(headers.get("X-Infraveil-Launcher-Host-ID") or "") != selected_host:
         raise RuntimeError("The launcher download does not match the server and exact release you reviewed. Nothing was installed or started. The one-use download ticket has been consumed: download a fresh Trust Console from this server's dashboard, run that new file, and review the new releases before installation.")
     launcher_path = config["launcher_file"]
+    _check_launcher_idle(config)
     _secure_dir(os.path.dirname(launcher_path))
     _secure_write(launcher_path, body)
     if os.name != "nt":

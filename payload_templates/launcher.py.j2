@@ -1482,11 +1482,12 @@ class _Progress:
         self._thread = None
         self._ms = {"fetch": 0, "decrypt": 0, "start": 0}
 
-    def begin(self, total, verb="Deploying"):
+    def begin(self, total, verb="Deploying", deferred=0):
         with self._lock:
             if self.active:
                 return
             self.total = max(1, int(total))
+            self.deferred = max(0, int(deferred))
             self.counts = {"fetch": 0, "decrypt": 0, "start": 0}
             self.failed = 0
             self._height = 0
@@ -1495,7 +1496,11 @@ class _Progress:
             self._ms = {"fetch": 0, "decrypt": 0, "start": 0}
             self.tty = bool(ANSI_ENABLED and sys.stdout and sys.stdout.isatty())
             self.active = True
-        log(f"{verb} {self.total} workload" + ("s" if self.total != 1 else "") + "...", level="INFO")
+        if self.deferred:
+            log(f"Starting a batch of {self.total} of {self.total + self.deferred} workloads. "
+                f"{self.deferred} waiting for the next sync.", level="INFO")
+        else:
+            log(f"{verb} {self.total} workload" + ("s" if self.total != 1 else "") + "...", level="INFO")
         if self.tty:
             self._thread = threading.Thread(target=self._loop, daemon=True)
             self._thread.start()
@@ -1522,18 +1527,18 @@ class _Progress:
             target = done - (done % step) if done < self.total else self.total
             if target > self._ms[k]:
                 self._ms[k] = target
-                out.append(f"{label}: {target}/{self.total}")
+                out.append(f"{label}: {target}/{self.total + self.deferred}")
         return out
 
     def _bar(self, done, width=22):
-        f = int(width * min(done, self.total) / self.total)
+        f = int(width * min(done, self.total) / (self.total + self.deferred))
         return c("\x1b[92m") + "█" * f + c(ANSI_GREY) + "░" * (width - f) + c(ANSI_RESET)
 
     def _frame(self):
-        lines = ["", "  " + c(ANSI_WHITE) + "INFRAVEIL" + c(ANSI_RESET) + c(ANSI_GREY) + f"   {self.total} workloads" + c(ANSI_RESET), ""]
+        lines = ["", "  " + c(ANSI_WHITE) + "INFRAVEIL" + c(ANSI_RESET) + c(ANSI_GREY) + f"   {self.total + self.deferred} workloads" + c(ANSI_RESET), ""]
         for k, label in self._PHASES:
             done = self.counts[k]
-            lines.append("   " + c(ANSI_GREY) + f"{label:<8}" + c(ANSI_RESET) + " " + self._bar(done) + c(ANSI_GREY) + f"  {done:>4}/{self.total}" + c(ANSI_RESET))
+            lines.append("   " + c(ANSI_GREY) + f"{label:<8}" + c(ANSI_RESET) + " " + self._bar(done) + c(ANSI_GREY) + f"  {done:>4}/{self.total + self.deferred}" + c(ANSI_RESET))
         elapsed = time.time() - self._t0
         tail = "   " + f"{self.counts['start']} agents started"
         if self.failed:
@@ -1587,7 +1592,11 @@ class _Progress:
                 self._draw()
             except Exception:
                 pass
-        msg = f"{online}/{total} agents started in {elapsed:.0f}s. Check application readiness in Workloads."
+        msg = f"{online}/{total + self.deferred} agents started in {elapsed:.0f}s."
+        if self.deferred:
+            msg += f" {self.deferred} waiting for the next sync."
+        else:
+            msg += " Check application readiness in Workloads."
         if failed:
             msg += f"  ({failed} failed)"
         log(msg, level="INFO" if not failed else "WARN")
@@ -1997,7 +2006,8 @@ def _register_boot_service(python_cmd, script_path):
                 pass
         return True, "Launcher unit loaded and enabled for boot. Runtime startup is not yet verified. Check: systemctl status infraveil-launcher", False
     except Exception as exc:
-        return False, "Could not auto-register a boot service (" + str(exc)[:160] + "). Automatic startup is not verified; review the existing service or continue manually.", False
+        return False, ("Boot registration skipped (" + str(exc)[:160] + "). This launcher will run in the current terminal. "
+                       "Leave it open. Review the existing service with systemctl status infraveil-launcher before enabling automatic startup."), False
 
 def run_onboarding():
     print("", flush=True)
@@ -2403,52 +2413,86 @@ def _create_windows_kill_job(proc):
         raise
 
 def _pid_alive(pid):
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return psutil.pid_exists(pid)
     try:
-        if pid <= 0:
-            return False
-        if os.name == "nt":
-            return psutil.pid_exists(pid)
         os.kill(pid, 0)
         return True
-    except Exception:
+    except ProcessLookupError:
         return False
+    except PermissionError:
+        return True
+
+
+# Keep the PID file format compatible with older launchers. Serialize stale
+# PID cleanup across new Linux launchers, including simultaneous fresh starts.
+_singleton_guard = None
+_singleton_file = None
+
 
 def acquire_singleton_lock():
+    global _singleton_guard, _singleton_file
+    import stat
     try:
+        if os.name == "posix":
+            import fcntl
+            guard = os.open(LOCK_PATH + ".guard", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                if not stat.S_ISREG(os.fstat(guard).st_mode):
+                    raise RuntimeError("Expected a regular launcher guard")
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(guard)
+                log("This installation is already running. Return to Workloads. To replace it, stop the original launcher first.", level="WARN")
+                raise SystemExit(1)
+            except Exception:
+                os.close(guard)
+                raise
+            _singleton_guard = guard
         try:
             fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(str(os.getpid()))
-            return
         except FileExistsError:
-            pass
-
-        if os.path.exists(LOCK_PATH):
-            try:
-                with open(LOCK_PATH, "r", encoding="utf-8") as f:
-                    existing_pid = int((f.read() or "0").strip() or "0")
-            except Exception:
-                existing_pid = 0
-            if existing_pid and _pid_alive(existing_pid) and existing_pid != os.getpid():
-                log(f"Another launcher instance is already running (pid {existing_pid}). Exiting.", level="ERR")
-                sys.exit(1)
-            try:
-                os.remove(LOCK_PATH)
-            except Exception:
-                pass
-        fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(str(os.getpid()))
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(LOCK_PATH, flags), "rb") as previous:
+                st = os.fstat(previous.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise RuntimeError("Expected a regular launcher lock")
+                raw = previous.read(32).strip()
+            if not raw.isdigit() or not 0 < int(raw) <= 2147483647:
+                raise RuntimeError("Incomplete launcher state. Check the original terminal before retrying.")
+            existing_pid = int(raw)
+            if existing_pid != os.getpid() and _pid_alive(existing_pid):
+                log(f"This folder is already in use (PID {existing_pid}). No second launcher was started. "
+                    "Return to Workloads, or stop this installation in its original terminal before replacing it.", level="WARN")
+                raise SystemExit(1)
+            if not os.path.samestat(st, os.lstat(LOCK_PATH)):
+                raise RuntimeError("Launcher ownership changed during startup")
+            os.remove(LOCK_PATH)
+            fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as lock:
+            lock.write(str(os.getpid()))
+            lock.flush()
+            _singleton_file = os.fstat(lock.fileno())
     except Exception as exc:
         log(f"Could not acquire launcher singleton lock: {exc}", level="ERR")
-        sys.exit(1)
+        raise SystemExit(1)
+
 
 def release_singleton_lock():
+    global _singleton_file, _singleton_guard
     try:
-        if os.path.exists(LOCK_PATH):
+        if _singleton_file is not None and os.path.samestat(_singleton_file, os.lstat(LOCK_PATH)):
             os.remove(LOCK_PATH)
-    except Exception:
+    except OSError:
         pass
+    finally:
+        _singleton_file = None
+        if _singleton_guard is not None:
+            os.close(_singleton_guard)
+            _singleton_guard = None
+
 
 def spawn_agent(agent_id, payload, name="unnamed", payload_hash=None, candidate_version="", stage_candidate=True, persist_state=True, runtime_retry_id=""):
     _require_agent_source_security_epoch(payload)
@@ -3429,7 +3473,7 @@ def poll_control_revision():
         return False
 
 def sync():
-    global shutdown_flag, control_plane_online, sync_failure_count
+    global shutdown_flag, control_plane_online, sync_failure_count, _sync_backoff_until
     global last_control_revision, last_control_epoch, control_poll_interval, control_poll_failures
     global last_stopped_notice_signature
     global _pending_cache_purge_ack, _pending_agent_cache_purge_acks
@@ -3467,6 +3511,21 @@ def sync():
         if (sent_cache_ack or sent_agent_acks or sent_command_results) and not _persist_runtime_state():
             raise RuntimeError("Could not persist pending control-plane acknowledgement")
         r = _request_with_retries("/launcher/sync", sync_payload, timeout=15, attempts=2)
+        if r.status_code == 429:
+            # A signed refusal is not a disconnect and acknowledges no results.
+            # Leave receipts intact and retry through the regular scheduler.
+            sync_failure_count += 1
+            delay = min(30, 2 ** min(sync_failure_count, 5))
+            try:
+                hint = r.json().get("retry_after")
+                if type(hint) is int and 0 < hint <= 300:
+                    delay = max(delay, hint)
+            except (ValueError, AttributeError, TypeError):
+                pass
+            _sync_backoff_until = time.monotonic() + delay + random.uniform(0, 0.4)
+            if sync_failure_count == 1 or sync_failure_count % 5 == 0:
+                log(f"Sync busy (HTTP 429). Retrying in {delay}s. Local agents keep running.", level="WARN")
+            return False
         if r.status_code == 403:
             try:
                 rejection = r.json()
@@ -3704,7 +3763,10 @@ def sync():
         changed = True
         _need_fetch = _need_fetch[:12]
     if len(_need_fetch) >= 4:
-        _progress.begin(len(_need_fetch))
+        if deferred_starts:
+            _progress.begin(len(_need_fetch), deferred=len(deferred_starts))
+        else:
+            _progress.begin(len(_need_fetch))
     _prefetch_payloads(_need_fetch, data.get("agent_fetch_concurrency", 4))
 
     for agent_id, meta in ordered:
@@ -3942,6 +4004,11 @@ def sync():
     if _progress.active:
         _persist_runtime_state()
     _progress.end()
+    if _need_fetch and not deferred_starts and len(server_agents) > 12:
+        # A later pass may have a different assignment or revocations. Count only
+        # local processes that are still running and still assigned in this pass.
+        running = sum(1 for aid in server_agents if aid in agents and agents[aid].poll() is None)
+        log(f"{running}/{len(server_agents)} assigned agents running. Check app health in Workloads.", level="INFO")
     _emit_node_skip_summary()
     return changed
 
@@ -4044,8 +4111,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
     NONINTERACTIVE = ("--yes" in sys.argv) or ("-y" in sys.argv) or ("--noninteractive" in sys.argv)
-    _migrate_legacy_layout()
     acquire_singleton_lock()
+    _migrate_legacy_layout()
     _load_runtime_state()
 
     ONBOARDING = _load_onboarding()
@@ -4092,6 +4159,7 @@ if __name__ == "__main__":
     log(f"Control check: {CONTROL_POLL_INTERVAL:.1f}s; full reconciliation: {CHECK_INTERVAL}s.", level="INFO")
     print("", flush=True)
 
+    _sync_backoff_until = 0.0
     next_full_sync = 0.0
     next_control_poll = time.monotonic() + random.uniform(0.0, control_poll_interval)
     while not shutdown_flag:
@@ -4104,7 +4172,9 @@ if __name__ == "__main__":
             if should_sync:
                 changed = sync()
                 now = time.monotonic()
-                if control_plane_online:
+                if _sync_backoff_until > now:
+                    next_control_poll = next_full_sync = _sync_backoff_until
+                elif control_plane_online:
                     next_full_sync = now + (FAST_RETRY_INTERVAL if changed else CHECK_INTERVAL)
                     next_control_poll = now + control_poll_interval
                 else:
