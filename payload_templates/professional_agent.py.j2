@@ -978,13 +978,16 @@ def report_error(error_text, send_console=True, label="[AGENT_ERROR]"):
     msg = f"{label} {text}"
     _write_boot_log(msg)
     _append_local_audit("agent_error", label=label, fingerprint=hashlib.sha256(fingerprint.encode("utf-8", errors="ignore")).hexdigest())
+    # A managed gateway can be the route to its own report receiver.
+    # Never hold the HTTP event loop open waiting for that round trip.
+    post = _enqueue_event_post if label == "[GATEWAY_ERROR]" else _signed_post_json
     try:
         if send_console:
-            _signed_post_json("/agent/log", {"client_id": CLIENT_ID, "agent_id": AGENT_ID, "log": msg[:2048]}, timeout=10)
+            post("/agent/log", {"client_id": CLIENT_ID, "agent_id": AGENT_ID, "log": msg[:2048]}, timeout=10)
     except Exception:
         pass
     try:
-        _signed_post_json("/report", {"client_id": CLIENT_ID, "agent_id": AGENT_ID, "error": text[:20000]}, timeout=10)
+        post("/report", {"client_id": CLIENT_ID, "agent_id": AGENT_ID, "error": text[:20000]}, timeout=10)
     except Exception:
         pass
 
@@ -1899,7 +1902,10 @@ def _event_post_worker():
             try:
                 delivered = False
                 last_reason = "unknown"
-                for attempt in range(1, _EVENT_POST_MAX_ATTEMPTS + 1):
+                # /report records an incident without an idempotency receipt.
+                # Preserve its original one-shot delivery even on an ambiguous result.
+                attempts = 1 if item["path"] == "/report" else _EVENT_POST_MAX_ATTEMPTS
+                for attempt in range(1, attempts + 1):
                     response = None
                     try:
                         response = _signed_post_json(item["path"], item["payload"], timeout=item.get("timeout", 5))
@@ -1916,7 +1922,7 @@ def _event_post_worker():
                             break
                     except Exception as exc:
                         last_reason = f"{type(exc).__name__}: {exc}"
-                    if attempt >= _EVENT_POST_MAX_ATTEMPTS:
+                    if attempt >= attempts:
                         break
                     with _event_post_drop_lock:
                         _event_post_retry_count += 1
