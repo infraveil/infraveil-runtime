@@ -29,7 +29,7 @@ The same workspace can give a connected AI assistant scoped access through the [
 
 ## Protected VM workloads
 
-**The upcoming launcher release includes four Protected VM slots per workspace on both Normal and Teams, at no extra charge.** A protected workload runs in a guest with its own Linux kernel on a compatible server you control.
+**The upcoming launcher release includes four Protected VM slots per Normal workspace, at no extra charge.** A protected workload runs in a guest with its own Linux kernel on a compatible server you control.
 
 The workspace owner reviews setup for a specific server with a passkey. The updated launcher can then stage the approved setup package. The host owner verifies and installs it, provisions the guest and approves its resources and network access. Setup requires a supported Ubuntu 24.04 x86-64 host with KVM, QEMU, libvirt and AppArmor.
 
