@@ -1360,9 +1360,11 @@ def _signed_get(path, params=None, timeout=10):
     verify_response_signature(response, request_nonce, path)
     return response
 
-def _request_with_retries(method, path, *, params=None, payload=None, timeout=10, attempts=3, backoff=1.5):
+def _request_with_retries(method, path, *, params=None, payload=None, timeout=10, attempts=3, backoff=1.5, on_retry=None):
     last_exc = None
     for attempt in range(max(1, attempts)):
+        if attempt and on_retry is not None:
+            on_retry(last_exc)
         try:
             if method == "GET":
                 return _signed_get(path, params=params, timeout=timeout)
@@ -1407,7 +1409,7 @@ def _managed_process_rss(name, proc):
     return None
 
 
-def heartbeat():
+def heartbeat(*, on_retry=None):
     global _pending_cache_purge_ack, _completed_cache_purge_request_id, _app_restart_result
     try:
         import psutil
@@ -1505,7 +1507,8 @@ def heartbeat():
     sent_restart = dict(_app_restart_result)
     if sent_restart:
         heartbeat_payload["app_restart_result"] = sent_restart
-    r = _request_with_retries("POST", "/agent/heartbeat", payload=heartbeat_payload, timeout=10, attempts=2)
+    r = _request_with_retries("POST", "/agent/heartbeat", payload=heartbeat_payload, timeout=10, attempts=2,
+                              on_retry=on_retry)
     if r.status_code == 423:
         raise _workspace_locked_from_response(r)
     if r.status_code != 200:
@@ -5300,6 +5303,8 @@ def _start_service_process(name, runtime, start, cwd, env):
     try:
         proc = subprocess.Popen(**popen_kwargs)
         proc._iv_instance = instance
+        proc._iv_exit_watcher = threading.Thread(
+            target=_watch_service_process, args=(name, runtime, proc, generation), daemon=True)
         if isolation is not None:
             proc._iv_starter_isolation = {**isolation, 'listener_fd': listener.fileno()}
         _service_processes[name] = proc
@@ -5308,7 +5313,7 @@ def _start_service_process(name, runtime, start, cwd, env):
         _append_local_audit("service_started", service=name, runtime=runtime, pid=proc.pid, cwd=cwd)
         threading.Thread(target=_stream_process_output, args=(name, proc.stdout, "[INFO]"), daemon=True).start()
         threading.Thread(target=_stream_process_output, args=(name, proc.stderr, "[ERROR]"), daemon=True).start()
-        threading.Thread(target=_watch_service_process, args=(name, runtime, proc, generation), daemon=True).start()
+        proc._iv_exit_watcher.start()
         return proc
     except FileNotFoundError as exc:
         if isolation is not None:
@@ -5370,12 +5375,12 @@ def _restart_managed_application(offer):
         proc._iv_operator_restart = True
         os.killpg(proc.pid, signal.SIGTERM)
         for grace, force in ((2.0, False), (1.5, True)):
+            deadline = time.monotonic() + grace
             if force:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     break
-            deadline = time.monotonic() + grace
             while time.monotonic() < deadline:
                 proc.poll()
                 # Reap only adopted children from this process group. A zombie
@@ -5398,7 +5403,22 @@ def _restart_managed_application(offer):
             break
         else:
             raise RuntimeError("Previous application group still present")
-        if _shutdown or _service_specs.get(name) is not spec or proc.poll() is None:
+        # The kernel can drop the group while the watcher is still publishing
+        # waitpid's return code or removing the old service entry. Finish both
+        # before reusing the name, within the current stop phase and offer.
+        watcher = getattr(proc, "_iv_exit_watcher", None)
+        if watcher is not None:
+            remaining = min(deadline - time.monotonic(), offer["expires_at"] - time.time())
+            watcher.join(timeout=max(0.0, remaining))
+            if watcher.is_alive():
+                raise RuntimeError("Previous application watcher still active")
+        if time.time() >= offer["expires_at"]:
+            failure = "offer_expired"
+            raise RuntimeError("Application restart expired during stop")
+        current = _service_processes.get(name)
+        if (_shutdown or _payload_mode != "process" or _service_specs.get(name) is not spec
+                or _current_payload_hash != offer["expected_payload_hash"] or proc.poll() is None
+                or (current is not None and current is not proc)):
             failure = "lifecycle_changed"
             raise RuntimeError("Application lifecycle changed")
         failure = "replacement_unconfirmed"
@@ -7690,8 +7710,10 @@ def run_payload_package(zip_bytes, recovery_repair=False):
         _runtime_package_hash = package_hash
         _persist_runtime_recovery()
 
+    # Retire the previous waiters at the first stop, after admission and
+    # persistence. A delayed exit can arrive after _shutdown clears below.
     _shutdown = True
-
+    _service_generation += 1
     _stop_service_processes()
 
     _shutdown = False
@@ -7797,6 +7819,27 @@ def main():
     global _payload_thread, _payload_mode, _gateway_thread, _payload_detached_ok, _payload_detached_note
     global _current_payload_hash, _current_payload_vendor_sig, _current_payload_approval_sig, _last_payload_reconcile, _current_payload_started_at
 
+    def heartbeat_cause(exc):
+        detail = str(exc)
+        safe = re.fullmatch(r"Heartbeat (?:rejected|response unverified) \(HTTP [0-9]{3}\)", detail)
+        return detail if safe else type(exc).__name__
+
+    def report_once():
+        # A transport retry inside one exchange is different from a missed
+        # confirmation. An immediate restart result is a separate exchange.
+        retries = []
+        try:
+            reply = heartbeat(on_retry=lambda error: retries.append(heartbeat_cause(error)))
+        except Exception:
+            if retries:
+                _append_local_audit("heartbeat_retries", retries=len(retries), detail=retries[-1], confirmed=False)
+            raise
+        _set_control_plane_status(True, "heartbeat ok")
+        if retries:
+            _append_local_audit("heartbeat_retries", retries=len(retries), detail=retries[-1],
+                                confirmed=True, confirmed_at=time.time())
+        return reply
+
     if sys.platform.startswith("linux"):
         _enable_linux_child_subreaper()
     cleanup_old_logs()
@@ -7816,17 +7859,14 @@ def main():
         try:
             _sync_security_policy()
             try:
-                response = heartbeat()
+                response = report_once()
                 if isinstance(response, dict) and response.get("report_app_restart"):
-                    heartbeat()
-                _set_control_plane_status(True, "heartbeat ok")
+                    report_once()
             except WorkspaceLocked as locked_exc:
                 _enter_workspace_locked_idle(locked_exc)
                 continue
             except Exception as hb_exc:
-                detail = str(hb_exc)
-                safe = re.fullmatch(r"Heartbeat (?:rejected|response unverified) \(HTTP [0-9]{3}\)", detail)
-                _set_control_plane_status(False, detail if safe else type(hb_exc).__name__)
+                _set_control_plane_status(False, heartbeat_cause(hb_exc))
 
             if _payload_thread == "RECOVERY_BLOCKED":
                 # Stay reachable, keep reporting the latched fault, and allow a
