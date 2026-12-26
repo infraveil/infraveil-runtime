@@ -547,6 +547,7 @@ class OutboundRecord:
         response_body request_body size bytes content_length duration_ms latency_ms capture
         healthy alive health restart health_check health_path health_observed_at health_failures
         restart_count manager rss_bytes runtime_mode starter_checks checks check observed_at service
+        starter_response_protocol starter_response_check elapsed_ms
         services manifest routes port port_allocation ports assigned preferred changed mode gateway
         recovery phase cause attempts limit retry_at next_action repair action state started_at
         reported_at cached_at cached_versions cache_present promoted active_payload_hash
@@ -581,6 +582,7 @@ class OutboundRecord:
         burst_agent_capacity process_rss_bytes command_protocol_version protocol_version
         waf rate limited decoy failed pid port gateway_listen gateway_port preferred assigned
         health_failures restart_count service_count rss_bytes app_restart_protocol gateway_protection_version
+        starter_response_protocol elapsed_ms
         event_delivery_observation_version gateway_counter_version last_control_revision interval
         rate_limit_rpm rate_limit_burst event_queue_size event_drop_count event_retry_count
         event_delivery_failure_count event_delivery_consecutive_failures
@@ -3570,8 +3572,9 @@ def _launcher_status_payload():
         "local_audit_tail": _read_local_audit_tail(),
     }
 
-def run_doctor():
+def run_doctor(command_id=""):
     checks = {
+        "command_id": command_id,
         "version": LAUNCHER_VERSION,
         "source_hash_present": bool(_launcher_source_hash()),
         "host_fingerprint_present": bool(_host_fingerprint()),
@@ -4001,7 +4004,7 @@ def sync():
         if not _begin_command_result(launcher_receipt, "launcher", LAUNCHER_HOST_ID, l_cmd):
             return True
         try:
-            run_doctor()
+            run_doctor(_command_receipt_id(launcher_receipt))
             _queue_command_result(launcher_receipt, "launcher", LAUNCHER_HOST_ID, l_cmd, "succeeded")
         except Exception as exc:
             _queue_command_result(launcher_receipt, "launcher", LAUNCHER_HOST_ID, l_cmd, "failed", str(exc))
@@ -4252,6 +4255,7 @@ def sync():
                 continue
             proc = agents.get(agent_id)
             audit = {
+                "command_id": _command_receipt_id(command_receipt),
                 "agent_id": agent_id,
                 "name": name,
                 "running": bool(proc is not None and proc.poll() is None),

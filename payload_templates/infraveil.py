@@ -15,7 +15,7 @@ Security modes:
 
 Common commands:
   python infraveil.py                 Continue the next required setup or run step.
-  python infraveil.py --menu          Open the advanced trust console.
+  python infraveil.py --menu          Review releases and manage approvals.
   python infraveil.py --setup         Complete guided trust enrollment.
   python infraveil.py --sign HASH     Sign one challenge or release hash.
   python infraveil.py --once          Review named changes for this server once.
@@ -26,6 +26,7 @@ single-use bootstrap capability. It is scrubbed from disk after enrollment.
 """
 
 import argparse
+from contextlib import contextmanager
 import getpass
 import hashlib
 import importlib.util
@@ -37,6 +38,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import textwrap
 import sys
 import time
 import urllib.error
@@ -1023,6 +1025,8 @@ _C = {
 
 
 def _col(value, key):
+    if not sys.stdout.isatty() or "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb":
+        return str(value)
     return _C.get(key, "") + str(value) + _C["d"]
 
 
@@ -1578,24 +1582,6 @@ def _ask_yes_no(prompt, default=False):
     return answer in {"y", "yes"}
 
 
-def _choose_policy(config):
-    policy = _ask("Approval policy (manual / allowlist / auto)", config.get("policy", "manual")).lower()
-    if policy not in {"manual", "allowlist", "auto"}:
-        raise RuntimeError("policy must be manual, allowlist, or auto")
-    if policy == "auto":
-        print(_col("AUTO signs every control-plane requested hash. The customer veto is not meaningful while AUTO is enabled.", "y"))
-        if _ask("Type AUTO to enable", "").strip() != "AUTO":
-            print(_col("Auto approval was not enabled; keeping manual policy.", "y"))
-            policy = "manual"
-    if policy == "allowlist":
-        allowlist_path = config["allowlist_file"]
-        if not os.path.exists(allowlist_path):
-            _secure_write(allowlist_path, "")
-        print(f"Add one approved SHA-256 hash per line to {allowlist_path}")
-    config["policy"] = policy
-    return policy
-
-
 def _choose_setup_policy(config):
     print(_col("\nRelease approvals", "b"))
     print("Manual review preserves this machine's independent veto over each new release hash.")
@@ -1603,9 +1589,9 @@ def _choose_setup_policy(config):
     automatic = _ask("Type AUTO to enable automatic approval, or press Enter for manual", "").strip() == "AUTO"
     config["policy"] = "auto" if automatic else "manual"
     if automatic:
-        print(_col("Automatic approval enabled. Use --menu to switch back to manual review.", "y"))
+        print(_col("Auto selected. Activation requires a successful check and background startup.", "y"))
     else:
-        print(_col("Manual approval enabled. Pending release hashes will require confirmation.", "c"))
+        print(_col("Manual review selected. Waiting releases need confirmation.", "c"))
     return config["policy"]
 
 
@@ -1663,7 +1649,7 @@ def _check_launcher_idle(config):
 def guided_setup(home, config, source_script):
     _check_launcher_idle(config)
     print(_col("\nINFRAVEIL TRUST CONSOLE — guided setup\n", "b"))
-    print(f"Managed directory: {home}")
+    print("Connect this server and review its first release. Future releases need your approval.")
     token = BOOTSTRAP_TOKEN or os.environ.get("INFRAVEIL_BOOTSTRAP_TOKEN", "").strip()
     if not token:
         token = getpass.getpass("Paste the one-use bootstrap code from the dashboard (hidden): ").strip()
@@ -1676,7 +1662,7 @@ def guided_setup(home, config, source_script):
         print(_col("Using the existing local approval key.", "g"))
     else:
         private_key = _generate_key(key_file)
-        print(_col(f"Created customer approval key: {key_file}", "g"))
+        print(_col("Created your private approval key on this computer.", "g"))
     public_key = _public_key_hex(private_key)
 
     status, challenge_body = _bootstrap_api(
@@ -1687,7 +1673,7 @@ def guided_setup(home, config, source_script):
         {"pubkey": public_key},
     )
     if status != 200:
-        raise RuntimeError(challenge_body.get("error") or f"bootstrap challenge failed (HTTP {status})")
+        raise RuntimeError(_approval_failure("Begin setup", status, challenge_body))
     challenge = str(challenge_body.get("challenge") or "").lower()
     signature = _sign(private_key, challenge)
 
@@ -1704,13 +1690,16 @@ def guided_setup(home, config, source_script):
         },
     )
     if status != 200:
-        raise RuntimeError(complete.get("error") or f"bootstrap completion failed (HTTP {status})")
+        raise RuntimeError(_approval_failure("Finish setup", status, complete))
     if str(complete.get("registered_pubkey") or "").lower() != public_key:
         raise RuntimeError("control plane registered a different approval public key")
 
     approval_token = str(complete.get("approval_token") or "")
     if len(approval_token) < 32:
         raise RuntimeError("bootstrap response did not contain a valid scoped approval token")
+    # Drop any prior Auto consent before replacing the workspace credential.
+    if config.get("auto_session"):
+        _change_policy(home, config, "manual")
     _secure_write(config["token_file"], approval_token + "\n")
     config["workspace_username"] = str(complete.get("username") or config.get("workspace_username") or "")
     config["launcher_host_id"] = str(complete.get("launcher_host_id") or config.get("launcher_host_id") or "")
@@ -1718,19 +1707,18 @@ def guided_setup(home, config, source_script):
     config["pending_install_url"] = str(complete.get("install_url") or "")
     config["pending_install_expires_at"] = float(complete.get("install_expires_at") or 0)
     config.pop("reviewed_launcher_source_hash", None)
+    config["policy"] = "manual"
+    config.pop("auto_session", None)
+    config["server_name"] = _screen_text(complete.get("server_name"))
     _save_config(home, config)
     _scrub_bootstrap_token([source_script, __file__, _installed_script(home)], token)
     # Basic setup never turns a setup confirmation into permission for future
     # releases. Automatic/allowlist policies remain explicit advanced choices.
-    config["policy"] = "manual"
-    print(_col("\nNew releases will stay paused until you review them.", "c"))
-    _save_config(home, config)
+    print(_col("\nReview the changes for this server.", "c"))
     _prepare_approval_automation(home, config)
 
     print(_col("\nTrust enrollment complete.", "g"))
-    print(f"Public key: {public_key}")
-    print(f"Scoped approval token: stored in {config['token_file']}")
-    print("The private key stayed on this machine.")
+    print("Manual review is on. Your private key stayed here. Open --menu to review future changes.")
     return complete
 
 
@@ -1757,14 +1745,14 @@ def run_installed_launcher(home, config):
     launcher_path = str(config.get("launcher_file") or "")
     if not launcher_path or not os.path.isfile(launcher_path):
         raise RuntimeError("The launcher is not installed on this machine. Download a fresh Trust Console from the dashboard first.")
-    print(_col(f"Starting the installed launcher at {launcher_path}", "c"))
+    print(_col("Starting the server connection.", "c"))
     if config.get("policy") == "auto":
         print(_col("Your advanced AUTO policy is still enabled: it signs future requested hashes and removes the practical veto. Use --menu to return to manual review.", "y"))
     elif config.get("policy") == "allowlist":
         print("Your advanced allowlist policy remains active; only explicitly listed hashes are preapproved.")
     else:
         print("Later changes are not automatically approved.")
-    print("To review releases, open a second terminal and run:")
+    print("To check for releases with this policy, open another terminal and run:")
     review_command = [sys.executable, _installed_script(home), "--once", "--home", home]
     if os.name == "nt":
         print("  " + subprocess.list2cmdline(review_command))
@@ -1816,7 +1804,7 @@ def install_launcher(home, config, run_after=True):
     config["pending_install_url"] = ""
     config["pending_install_expires_at"] = 0
     _save_config(home, config)
-    print(_col(f"Verified launcher {source_hash[:16]}… and installed it at {launcher_path}", "g"))
+    print(_col("The server software was verified and installed.", "g"))
     if run_after:
         print(_col("The launcher is verified. Its own guided setup will continue in this terminal.", "c"))
         return run_installed_launcher(home, config)
@@ -1831,17 +1819,6 @@ def run_or_install_launcher(home, config):
 
 def _load_approval_token(config):
     return _read_secret_file(config["token_file"], "approval token")
-
-
-def _decide(config, payload_hash, agents, allowlist):
-    policy = config.get("policy", "manual")
-    if policy == "auto":
-        return True
-    if policy == "allowlist":
-        return payload_hash in allowlist
-    identities = ", ".join(item.get("name") or item.get("agent_id") or item.get("launcher_host_id") or "?" for item in agents)
-    print(f"\nRelease awaiting approval:\n  hash: {payload_hash}\n  requested by: {identities or '(identity unavailable)'}")
-    return _ask_yes_no("Approve this exact hash", False)
 
 
 def _submit_batch(config, token, approvals):
@@ -1939,13 +1916,64 @@ def _selected_release_snapshot(body, config):
     }
 
 
-def _read_selected_releases(config, token, public_key):
+def _screen_text(value):
+    # Server names, app names and versions are untrusted terminal input.
+    return " ".join("".join(c if c.isprintable() else " " for c in str(value or "")).split())
+
+
+def _approval_failure(operation, status, body):
+    # Only explain a refusal at the level returned by the service. Never echo
+    # response text, private URLs, exception strings or capability values.
+    if not status:
+        return f"{operation}: no usable response. Check the connection and refresh before retrying."
+    reason = body.get("error") if isinstance(body, dict) else None
+    code = body.get("code") if isinstance(body, dict) else None
+    if status == 403 and code == "trust_console_forbidden":
+        if reason == "Use one Trust Console credential for its own operation":
+            detail = "The service requires a single console identity. Use the original console without other sign-in headers."
+        elif reason == "A current Trust Console credential for this workspace is required":
+            detail = ("The workspace did not accept this console credential. Check the workspace and use its most recent "
+                      "console. If it was replaced, reconnect with the existing private key.")
+        else:
+            detail = "Console access was refused. Check the selected workspace and refresh."
+    elif status == 403:
+        detail = "Request refused without a specific reason. Check Release review and share the operation, time and HTTP code if it persists."
+    elif status == 429:
+        detail = "Too many checks. Wait before refreshing."
+    elif status == 200:
+        detail = "The response was incomplete. Refresh Release review."
+    else:
+        detail = "Refresh Release review before retrying."
+    return f"{operation} (HTTP {status}): {detail}"
+
+
+def _read_pending(config, token, public_key):
     status, body = _approval_api(config, token, "GET", "/client/api/release-approval/pending")
     if status != 200 or not isinstance(body, dict):
-        raise RuntimeError(f"Could not read the current releases (HTTP {status}). Nothing was signed; run --once to retry.")
+        raise RuntimeError(_approval_failure("Could not read pending releases (GET pending)", status, body))
     if str(body.get("registered_pubkey") or "").lower() != public_key:
-        raise RuntimeError("The workspace approval key does not match this local key. Nothing was signed.")
+        raise RuntimeError("The workspace approval key does not match this local key. Use the computer holding the enrolled key.")
+    pending = body.get("pending")
+    if not isinstance(pending, list) or any(not isinstance(value, str) or not _HEX64.fullmatch(value) for value in pending):
+        raise RuntimeError("The release list is incomplete. Refresh Release review.")
+    return body
+
+
+def _read_selected_releases(config, token, public_key):
+    body = _read_pending(config, token, public_key)
     return _selected_release_snapshot(body, config)
+
+
+def _submit_exact(config, token, batch):
+    status, response = _submit_batch(config, token, batch)
+    if status != 200:
+        raise RuntimeError(_approval_failure("Submit approvals (POST approve-batch)", status, response)
+                           + " Check what was accepted before another attempt.")
+    expected = {entry["payload_hash"] for entry in batch}
+    acknowledged = response.get("approved") if isinstance(response, dict) else None
+    if (not isinstance(acknowledged, list) or len(acknowledged) != len(batch)
+            or not all(isinstance(item, str) for item in acknowledged) or set(acknowledged) != expected):
+        raise RuntimeError("The exact approval batch was not confirmed. Refresh Release review before another attempt.")
 
 
 def _confirm_named_release_set(snapshot):
@@ -1957,16 +1985,19 @@ def _confirm_named_release_set(snapshot):
         tuple((1, len(part.lstrip("0")), part.lstrip("0")) if part.isdecimal() else (0, part.casefold())
               for part in re.split(r"([0-9]+)", item[2])),
         item[0] != "Application release", item[0], item[1]))
-    print(_col(f"\nRelease review for {snapshot['host_name']}", "b"))
+    if _terminal_ui():
+        return _review_screen(snapshot, components)
+    print(_col(f"\nRelease review for {_screen_text(snapshot['host_name'])}", "b"))
     for index, (kind, _identity, name, version, _digest) in enumerate(components, 1):
+        name, version = _screen_text(name), _screen_text(version)
         version_text = f" — version {version}" if version and kind != "Application release" else ""
         print(f"  {index}) {name}: {kind.lower()}{version_text}")
-    print("Approving this list signs only these current releases. Future or changed releases still need review.")
+    print("Approve only this list on this server. This does not change your policy.")
     while True:
-        answer = _ask("Approve the displayed releases? (y/N, or details to inspect exact hashes)", "n").lower()
+        answer = _ask("Approve this list? y/N or details", "n").lower()
         if answer in {"details", "d"}:
             for kind, identity, name, version, digest in components:
-                print(f"  {name} | {kind} | {identity} | {version or 'current package'}\n    SHA-256 {digest}")
+                print(f"  {_screen_text(name)} | {kind} | {_screen_text(identity)} | {_screen_text(version) or 'current package'}\n    SHA-256 {digest}")
             continue
         return answer in {"y", "yes"}
 
@@ -1985,22 +2016,19 @@ def _review_selected_releases(config):
         config["reviewed_launcher_source_hash"] = snapshot["launcher_source_hash"]
         return 0
     if not _confirm_named_release_set(snapshot):
-        raise RuntimeError("Release approval was cancelled. Nothing was signed or started; run --once when ready.")
+        raise RuntimeError("Release approval was cancelled. Nothing was signed or started. Choose Review when ready.")
     current = _read_selected_releases(config, token, public_key)
     if current["unbound"] or (current["components"], current["required"]) != (snapshot["components"], snapshot["required"]):
         raise RuntimeError("The displayed releases changed during review. Nothing was signed; run --once to review the new list.")
     approvals = [{"payload_hash": digest, "signature": _sign(private_key, digest)} for digest in snapshot["required"]]
     for offset in range(0, len(approvals), APPROVAL_BATCH_SIZE):
         batch = approvals[offset:offset + APPROVAL_BATCH_SIZE]
-        status, response = _submit_batch(config, token, batch)
-        expected = {entry["payload_hash"] for entry in batch}
-        acknowledged = response.get("approved") if isinstance(response, dict) else None
-        if status != 200 or not isinstance(acknowledged, list) or set(acknowledged) != expected:
-            raise RuntimeError(f"The exact approval batch was not confirmed (HTTP {status}). Setup is not complete; run --once to reconcile.")
+        _submit_exact(config, token, batch)
     final = _read_selected_releases(config, token, public_key)
     if final["unbound"] or final["components"] != snapshot["components"] or final["required"]:
         raise RuntimeError("The selected releases are still pending or changed after approval. Setup is not complete; run --once to review them.")
-    _log(config, f"APPROVED {len(approvals)} displayed exact release hashes. Future changes remain manual.")
+    changes = "change" if len(approvals) == 1 else "changes"
+    _log(config, f"APPROVED {len(approvals)} {changes} on {_screen_text(snapshot['host_name'])}. Check the running app in the dashboard.")
     config["reviewed_launcher_source_hash"] = final["launcher_source_hash"]
     return 0
 
@@ -2015,50 +2043,45 @@ def approve_pending(config, once=False):
     private_key = _load_private_key(config["key_file"])
     public_key = _public_key_hex(private_key)
     token = _load_approval_token(config)
-    _log(config, f"trust console started | policy={config.get('policy')} | public_key={public_key[:16]}…")
     while True:
-        status, body = _approval_api(config, token, "GET", "/client/api/release-approval/pending")
-        if status in {401, 403}:
-            _log(config, "ERROR: scoped approval token rejected. Download a fresh Trust Console to reconnect.")
-            return 1 if once else _sleep(config)
-        if status != 200:
-            _log(config, f"WARN: pending release check failed (HTTP {status}): {body.get('error', '')}")
-            if once:
-                return 1
-            _sleep(config)
-            continue
-        registered = str(body.get("registered_pubkey") or "").lower()
-        if registered != public_key:
-            _log(config, "REFUSING: the workspace public key does not match this local private key.")
+        try:
+            _automatic_cycle(config, token, private_key, public_key)
+        except RuntimeError as error:
+            _log(config, f"ERROR: {error}")
             return 1
-        pending = [str(value).lower() for value in body.get("pending") or [] if _HEX64.fullmatch(str(value).lower())]
-        identities = {}
-        for item in list(body.get("agents") or []) + list(body.get("launchers") or []):
-            for key in ("payload_hash", "runtime_source_hash"):
-                payload_hash = str(item.get(key) or "").lower()
-                if payload_hash:
-                    identities.setdefault(payload_hash, []).append(item)
-        allowlist = _load_allowlist(config.get("allowlist_file"))
-        approvals = []
-        if not pending:
-            _log(config, "ok: nothing pending; desired releases are approved.")
-        for payload_hash in pending:
-            if _decide(config, payload_hash, identities.get(payload_hash, []), allowlist):
-                approvals.append({"payload_hash": payload_hash, "signature": _sign(private_key, payload_hash)})
-            else:
-                _log(config, f"HELD {payload_hash[:16]}…")
-        for offset in range(0, len(approvals), APPROVAL_BATCH_SIZE):
-            batch = approvals[offset : offset + APPROVAL_BATCH_SIZE]
-            status, response = _submit_batch(config, token, batch)
-            if status != 200:
-                _log(config, f"FAILED signed batch (HTTP {status}): {response.get('error', '')}")
-                if once:
-                    return 1
-            else:
-                _log(config, f"APPROVED {int(response.get('approved_count') or len(batch))} exact release hashes")
         if once:
             return 0
         _sleep(config)
+
+
+def _automatic_cycle(config, token, private_key, public_key):
+    policy = config.get("policy")
+    if policy not in {"allowlist", "auto"}:
+        raise RuntimeError("Choose an approval policy in --menu before continuing.")
+    body = _read_pending(config, token, public_key)
+    if config.get("launcher_host_id"):
+        matching = [host for host in body.get("launchers") or [] if isinstance(host, dict)
+                    and host.get("launcher_host_id") == config["launcher_host_id"]]
+        if len(matching) != 1:
+            raise RuntimeError("The selected server is missing or ambiguous. Check the workspace before signing.")
+    pending = list(dict.fromkeys(body["pending"]))
+    allowed = _load_allowlist(config.get("allowlist_file")) if policy == "allowlist" else set()
+    selected = [value for value in pending if policy == "auto" or value in allowed]
+    if len(selected) < len(pending):
+        _log(config, f"HELD {len(pending) - len(selected)} changes outside your approved list.")
+    for offset in range(0, len(selected), APPROVAL_BATCH_SIZE):
+        batch = [{"payload_hash": value, "signature": _sign(private_key, value)}
+                 for value in selected[offset:offset + APPROVAL_BATCH_SIZE]]
+        _submit_exact(config, token, batch)
+        _log(config, f"APPROVED {len(batch)} requested " + ("change." if len(batch) == 1 else "changes."))
+    if selected and config.get("launcher_host_id"):
+        try:
+            final = _read_pending(config, token, public_key)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{exc} Earlier approvals were accepted. Recheck Release review before retrying.") from exc
+        if set(selected).intersection(final["pending"]):
+            raise RuntimeError("Some accepted releases still appear pending. Refresh Release review before retrying.")
+    return len(selected)
 
 
 def _approval_service_slug(config):
@@ -2087,6 +2110,7 @@ def _mac_approval_service(home, config):
         "WorkingDirectory": home,
         "EnvironmentVariables": {
             "INFRAVEIL_CONTROL_HOME": home,
+            "INFRAVEIL_APPROVAL_SESSION": config.get("auto_session", ""),
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         },
         "RunAtLoad": True,
@@ -2099,97 +2123,256 @@ def _mac_approval_service(home, config):
     }
 
 
+@contextmanager
+def _console_guard(home, name):
+    """Separate the short policy/approval transaction from worker ownership."""
+    path = _path(home, name + ".lock")
+    if os.path.islink(path):
+        raise RuntimeError("Check the protected console directory before continuing.")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError, OSError):
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+def _worker_report(home, run, phase, message=""):
+    _secure_write(_path(home, "approval-status.json"), json.dumps({
+        "run": run, "phase": phase, "at": time.time(), "message": _screen_text(message)[:480],
+    }) + "\n")
+
+
+def _last_worker_report(home, run):
+    if not run:
+        return {}
+    try:
+        status = json.loads(_read_secret_file(_path(home, "approval-status.json"), "approval status"))
+        if isinstance(status, dict) and status.get("run") == run and type(status.get("at")) in (int, float):
+            return status
+    except (ValueError, OSError, RuntimeError):
+        pass
+    return {}
+
+
+def _worker_busy(home):
+    with _console_guard(home, "approval-worker") as acquired:
+        return not acquired
+
+
+def _recent_approval_check(config, last):
+    return last.get("phase") == "active" and 0 <= time.time() - last.get("at", 0) < max(5, int(config["interval"])) + 30
+
+
+def _policy_description(home, config):
+    policy = config.get("policy", "manual")
+    if policy == "auto":
+        last = _last_worker_report(home, config.get("auto_session"))
+        if not last:
+            return "Auto saved earlier. Activity unconfirmed. Choose Manual or confirm Auto again."
+        if last.get("phase") == "paused":
+            return "Auto saved, paused. " + _screen_text(last.get("message"))
+        if _worker_busy(home):
+            if last.get("phase") == "ready":
+                return "Auto saved. Waiting for the first background check."
+            if _recent_approval_check(config, last):
+                return "Auto active for every server. Last checked " + time.strftime("%H:%M:%S", time.localtime(last["at"]))
+            return "Auto saved. The background check is overdue."
+        return "Auto saved, background checks stopped. Review your choice to resume."
+    if policy == "allowlist":
+        return "Approved list. Scripted checks sign only listed releases."
+    return "Manual. You approve each release."
+
+
+def _same_policy(config, other):
+    return all(config.get(name) == other.get(name) for name in (
+        "policy", "auto_session", "workspace_username", "launcher_host_id", "base_url", "key_file",
+        "token_file", "allowlist_file"))
+
+
+def _managed_approvals(home, run):
+    # A candidate process first signals readiness. It cannot use the local key
+    # before the user's matching, successfully checked choice is committed.
+    if not re.fullmatch(r"[a-f0-9]{32}", run):
+        return 1
+    with _console_guard(home, "approval-worker") as acquired:
+        if not acquired:
+            return 0
+        saved = _load_config(home)
+        last = _last_worker_report(home, run)
+        if saved.get("auto_session") == run and last.get("phase") == "paused":
+            return 0
+        _worker_report(home, run, "ready")
+        deadline = time.monotonic() + 18
+        while time.monotonic() < deadline:
+            config = _load_config(home)
+            if config.get("policy") == "auto" and config.get("auto_session") == run:
+                break
+            time.sleep(.15)
+        else:
+            return 0
+
+        while True:
+            with _console_guard(home, "approval-change") as locked:
+                if locked:
+                    if not _same_policy(config, _load_config(home)):
+                        return 0
+                    try:
+                        key = _load_private_key(config["key_file"])
+                        _automatic_cycle(config, _load_approval_token(config), key, _public_key_hex(key))
+                    except Exception as exc:
+                        message = str(exc) if isinstance(exc, RuntimeError) else "Check local key access and refresh Release review."
+                        _worker_report(home, run, "paused", message)
+                        _log(config, "Approval paused. " + _screen_text(message))
+                        # A refusal is final. Do not let a service manager retry a signed batch.
+                        return 0
+                    _worker_report(home, run, "active")
+            delay = max(5, int(config["interval"])) if locked else .3
+            until = time.monotonic() + delay
+            while time.monotonic() < until:
+                time.sleep(min(.5, max(0, until - time.monotonic())))
+                if not _same_policy(config, _load_config(home)):
+                    return 0
+
+
+def _require_automatic_consent(home, config):
+    if config.get("policy") == "auto":
+        report = _last_worker_report(home, config.get("auto_session"))
+        if not report or report.get("phase") not in ("ready", "active"):
+            raise RuntimeError("Auto approval is unconfirmed or paused. Open --menu and review the policy before signing.")
+
+
 def _start_auto_approval_watcher(home, config):
-    if config.get("policy") != "auto":
-        return
+    if config.get("policy") != "auto" or not config.get("auto_session"):
+        raise RuntimeError("Choose Auto in the console to start automatic approval.")
+    if _worker_busy(home):
+        raise RuntimeError("A background check is still running. Refresh before changing approvals.")
+    run = config["auto_session"]
     _secure_dir(_path(home, "logs"))
+    process = None
     if platform.system().lower() == "darwin":
         label = _approval_service_label(config)
         domain = f"gui/{os.getuid()}"
         service_path = os.path.expanduser(f"~/Library/LaunchAgents/{label}.plist")
         service = _mac_approval_service(home, config)
+        if os.path.isfile(service_path):
+            with open(service_path, "rb") as handle:
+                prior = plistlib.load(handle)
+            if prior.get("WorkingDirectory") != home:
+                raise RuntimeError("Another console owns this service. Check the original computer.")
         _secure_write(service_path, plistlib.dumps(service, fmt=plistlib.FMT_XML).decode("utf-8"))
-        subprocess.run(
-            ["launchctl", "bootout", f"{domain}/{label}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        subprocess.run(
-            ["launchctl", "enable", f"{domain}/{label}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(["launchctl", "enable", f"{domain}/{label}"], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, check=False)
         subprocess.check_call(["launchctl", "bootstrap", domain, service_path])
-        print(_col("Automatic release approval is running in the background.", "g"))
-        return
-
-    pid_file = _path(home, "approval-watcher.pid")
-    try:
-        existing_pid = int(_read_secret_file(pid_file, "approval watcher PID") or 0)
-        if existing_pid > 1:
-            os.kill(existing_pid, 0)
-            return
-    except Exception:
-        pass
-    stdout_path = _path(home, os.path.join("logs", "approver.stdout.log"))
-    stderr_path = _path(home, os.path.join("logs", "approver.stderr.log"))
-    popen_options = {
-        "cwd": home,
-        "env": _sanitized_runtime_env(home),
-        "stdin": subprocess.DEVNULL,
-        "close_fds": True,
-    }
-    if os.name == "nt":
-        popen_options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
     else:
-        popen_options["start_new_session"] = True
-    with open(stdout_path, "ab", buffering=0) as stdout_handle, open(stderr_path, "ab", buffering=0) as stderr_handle:
-        process = subprocess.Popen(
-            [_venv_python(home), "-I", "-u", _installed_script(home), "--watch", "--home", home],
-            stdout=stdout_handle,
-            stderr=stderr_handle,
-            **popen_options,
-        )
-    _secure_write(pid_file, str(process.pid) + "\n")
-    print(_col("Automatic release approval is running in the background for this login session.", "g"))
+        options = {"cwd": home, "env": dict(_sanitized_runtime_env(home), INFRAVEIL_APPROVAL_SESSION=run),
+                   "stdin": subprocess.DEVNULL, "close_fds": True}
+        if os.name == "nt":
+            options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+        else:
+            options["start_new_session"] = True
+        with open(_path(home, "logs/approver.stdout.log"), "ab", buffering=0) as stdout, \
+                open(_path(home, "logs/approver.stderr.log"), "ab", buffering=0) as stderr:
+            process = subprocess.Popen(
+                [_venv_python(home), "-I", "-u", _installed_script(home), "--watch", "--home", home],
+                stdout=stdout, stderr=stderr, **options)
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if process and process.poll() is not None:
+            break
+        last = _last_worker_report(home, run)
+        if last.get("phase") == "ready" and _worker_busy(home):
+            return
+        time.sleep(.1)
+    raise RuntimeError("Background approval did not start. Check diagnostics and refresh Release review.")
 
 
 def _stop_auto_approval_watcher(home, config):
+    # Workers check the choice on disk before each signing pass. A stale PID
+    # from an older install is never sufficient authority to kill a process.
     if platform.system().lower() == "darwin":
         label = _approval_service_label(config)
-        domain = f"gui/{os.getuid()}"
         service_path = os.path.expanduser(f"~/Library/LaunchAgents/{label}.plist")
-        subprocess.run(
-            ["launchctl", "bootout", f"{domain}/{label}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        try:
+        if os.path.isfile(service_path):
+            with open(service_path, "rb") as handle:
+                service = plistlib.load(handle)
+            if service.get("WorkingDirectory") != home:
+                raise RuntimeError("Another console owns the background service. Check it on the original computer.")
+            subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=False)
             os.remove(service_path)
-        except FileNotFoundError:
-            pass
-        return
-    pid_file = _path(home, "approval-watcher.pid")
-    try:
-        process_id = int(_read_secret_file(pid_file, "approval watcher PID") or 0)
-        if process_id > 1:
-            os.kill(process_id, 15)
-    except Exception:
-        pass
-    try:
-        os.remove(pid_file)
-    except FileNotFoundError:
-        pass
+
+
+def _change_policy(home, config, proposed):
+    if proposed not in {"auto", "manual", "allowlist"}:
+        raise RuntimeError("Choose Manual, Approved list or Auto.")
+    with _console_guard(home, "approval-change") as acquired:
+        if not acquired:
+            raise RuntimeError("An approval is in progress. Refresh and try again when it finishes.")
+        if os.path.exists(_config_path(home)) and not _same_policy(config, _load_config(home)):
+            raise RuntimeError("The workspace or policy changed in another console. Refresh to review it.")
+        prior = dict(config)
+        candidate = dict(config, policy=proposed)
+        candidate.pop("auto_session", None)
+        if proposed == "auto":
+            if _worker_busy(home):
+                raise RuntimeError("Background approval is already running. Refresh to check its status.")
+            if not config.get("launcher_host_id"):
+                raise RuntimeError("Select the console registered for this server before enabling Auto.")
+            if os.path.exists(_path(home, "approval-watcher.pid")):
+                raise RuntimeError("Check the previous console in Diagnostics. Stop any older signer before turning on Auto.")
+            try:
+                key = _load_private_key(candidate["key_file"])
+                count = _automatic_cycle(candidate, _load_approval_token(candidate), key, _public_key_hex(key))
+            except Exception as exc:
+                # A failed resume must not be retried silently when the user
+                # next launches the console. Keep the saved preference intact.
+                if prior.get("policy") == "auto" and prior.get("auto_session"):
+                    message = str(exc) if isinstance(exc, RuntimeError) else "Check key access and review the policy."
+                    _worker_report(home, prior["auto_session"], "paused", message)
+                raise
+            candidate["auto_session"] = os.urandom(16).hex()
+            try:
+                _start_auto_approval_watcher(home, candidate)
+            except Exception as exc:
+                if prior.get("policy") == "auto" and prior.get("auto_session"):
+                    _worker_report(home, prior["auto_session"], "paused", "Check Diagnostics before retrying.")
+                noun = "change" if count == 1 else "changes"
+                raise RuntimeError(f"Auto did not start. Already approved {count} {noun}. Check Diagnostics before retrying.") from exc
+        if proposed == "allowlist" and not os.path.exists(candidate["allowlist_file"]):
+            _secure_write(candidate["allowlist_file"], "")
+        try:
+            _save_config(home, candidate)
+        except Exception:
+            # A permissions error can occur after atomic replacement.
+            if os.path.isfile(_config_path(home)) and _same_policy(candidate, _load_config(home)):
+                _save_config(home, prior)
+            raise
+        config.update(candidate)
+        if proposed != "auto":
+            config.pop("auto_session", None)
+            _stop_auto_approval_watcher(home, config)
+        return _policy_description(home, config)
 
 
 def _prepare_approval_automation(home, config):
     if config.get("policy") == "auto":
-        if approve_pending(config, once=True) != 0:
-            raise RuntimeError("Could not verify the initial release-approval state")
-        _start_auto_approval_watcher(home, config)
+        _require_automatic_consent(home, config)
+        if not _worker_busy(home):
+            _change_policy(home, config, "auto")
+        elif not _recent_approval_check(config, _last_worker_report(home, config.get("auto_session"))):
+            raise RuntimeError("Background approval is unconfirmed. Refresh in --menu before starting.")
     else:
         _stop_auto_approval_watcher(home, config)
         if approve_pending(config, once=True) != 0:
@@ -2201,64 +2384,421 @@ def _sleep(config):
     return 0
 
 
-def _status(home, config):
-    print(_col("\nINFRAVEIL TRUST CONSOLE\n", "b"))
-    print(f"  Managed home     {home}")
-    print(f"  Approval key     {'READY' if os.path.isfile(config['key_file']) else 'NOT SET'}")
-    print(f"  Approval token   {'READY' if os.path.isfile(config['token_file']) else 'NOT SET'}")
-    print(f"  Policy           {config.get('policy', 'manual')}")
-    print(f"  Launcher         {'INSTALLED' if os.path.isfile(config['launcher_file']) else 'NOT INSTALLED'}")
-    print(f"  Workspace        {config.get('workspace_username') or 'not connected'}")
+def _terminal_ui():
+    return (sys.stdin.isatty() and sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+            and shutil.get_terminal_size().columns >= 32 and shutil.get_terminal_size().lines >= 13)
+
+
+def _navigation_key(timeout=None, *, typing=False):
+    """One event. Restore cooked input even on SSH disconnect or Ctrl-C."""
+    if os.name == "nt":
+        import msvcrt
+        if timeout is not None:
+            until = time.monotonic() + timeout
+            while not msvcrt.kbhit():
+                if time.monotonic() >= until:
+                    return "timeout"
+                time.sleep(.06)
+        key = msvcrt.getwch()
+        if key in ("\x00", "\xe0"):
+            return {"H": "up", "P": "down", "K": "back", "M": "enter"}.get(msvcrt.getwch(), "")
+    else:
+        import select
+        import termios
+        import tty
+        fd = sys.stdin.fileno()
+        previous = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd, termios.TCSANOW)
+            if not select.select([fd], [], [], timeout)[0]:
+                return "timeout"
+            key = os.read(fd, 1).decode("ascii", "ignore")
+            if key == "\x1b" and select.select([fd], [], [], .12)[0]:
+                if os.read(fd, 1) in (b"[", b"O") and select.select([fd], [], [], .12)[0]:
+                    return {b"A": "up", b"B": "down", b"D": "back", b"C": "enter"}.get(os.read(fd, 1), "")
+                return ""
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, previous)
+    if key == "\x03":
+        raise KeyboardInterrupt()
+    if key in ("", "\x04"):
+        return "quit" if typing else "q"
+    if typing:
+        return {"\r": "enter", "\n": "enter", "\x1b": "back", "\x7f": "erase",
+                "\x08": "erase", "q": "quit", "Q": "quit"}.get(key, key)
+    return {"\r": "enter", "\n": "enter", "\x1b": "back", "\x7f": "back",
+            "\x08": "back", "\t": "down", "k": "up", "j": "down"}.get(key.lower(), key.lower())
+
+
+class _QuitConsole(Exception):
+    pass
+
+
+def _menu_frame(title, lines, actions, index, columns, rows, page=0):
+    # Leave one cell at the right and bottom for terminals that auto-wrap.
+    width = min(80, columns - 1)
+    header = ["INFRAVEIL   /   " + title] if width >= 46 else [title]
+    copy = [part for line in lines if line for part in textwrap.wrap(_screen_text(line), width)]
+    choices = []
+    for i, (_, caption) in enumerate(actions):
+        prefix = "> " if i == index else "  "
+        choices.extend(textwrap.wrap(caption, width, initial_indent=prefix, subsequent_indent="  "))
+    footer = ("Up/Down   Enter Select   Esc Back   Q Quit" if width >= 44 else
+              "Up/Dn  Enter Select  Esc Back  Q Quit" if width >= 37 else "^v Enter Select Esc Back Q Quit")
+    available = rows - len(header) - len(choices) - 5
+    if available < 2:
+        return None
+    pages = max(1, (len(copy) + available - 1) // available)
+    page %= pages
+    if pages > 1:
+        section = copy[page*available:(page+1)*available]
+        section.append(f"Space: more   {page+1}/{pages}")
+    else:
+        section = copy
+    return (header + ["-"*width] + section + [""] + choices + ["", footer], pages)
+
+
+def _select(title, lines, actions, *, timeout=None, review=False):
+    """A compact keyboard menu with a numbered fallback for pipes and dumb terminals."""
+    index = page = 0
+    typed, size = "", None
+    if _terminal_ui():
+        try:
+            sys.stdout.write("\033[?1049h\033[?25l")
+            while True:
+                columns, rows = shutil.get_terminal_size()
+                if size != (columns, rows):
+                    index = page = 0
+                    size = columns, rows
+                frame = _menu_frame(title, lines, actions, index, columns, rows, page)
+                if frame is None:
+                    break
+                text, pages = frame
+                page %= pages
+                if review and page + 1 < pages:
+                    text = [line.replace("Approve this list", "Read next page") for line in text]
+                sys.stdout.write("\033[H\033[2J" + "\n".join(_col(s, "c") if s.startswith("> ") else s for s in text))
+                sys.stdout.flush()
+                key = _navigation_key(timeout)
+                if key == "q":
+                    raise _QuitConsole()
+                if key in ("up", "down"):
+                    typed = ""
+                    index = (index + (1 if key == "down" else -1)) % len(actions)
+                elif key == " ":
+                    page = (page + 1) % pages
+                elif key == "enter":
+                    if review and actions[index][0] == "approve" and page + 1 < pages:
+                        page += 1
+                        index = 0
+                    else:
+                        return actions[index][0]
+                elif key in {"timeout", "back"} or key in {item[0] for item in actions} or key.isdigit():
+                    return key
+                elif len(key) == 1 and key.isalpha() and not review:
+                    typed = (typed + key)[-16:]
+                    matches = [i for i,(name, _) in enumerate(actions) if name.startswith(typed)]
+                    if matches:
+                        index = matches[0]
+                    else:
+                        typed = ""
+        finally:
+            sys.stdout.write("\033[?25h\033[?1049l")
+            sys.stdout.flush()
+    width = max(24, min(76, shutil.get_terminal_size().columns - 1))
+    print("\n" + title)
+    for line in lines:
+        if line:
+            print(textwrap.fill(_screen_text(line), width))
+    for i, (key, caption) in enumerate(actions):
+        print(textwrap.fill(("> " if not i else "  ") + key + ") " + caption, width, subsequent_indent="    "))
+    answer = _ask("Select · B Back · Q Quit", "back").lower()
+    if answer in ("q", "quit", "exit", "0"):
+        raise _QuitConsole()
+    return "back" if answer in ("b", "back") else answer
+
+
+def _review_screen(snapshot, components):
+    # Approval is reachable only after seeing the entire named list. A long
+    # release or a narrow terminal must never turn a truncated list into consent.
+    labels = {"App runtime":"Infraveil update", "Server controller":"Server software",
+              "Application release":"App release"}
+    count = len(snapshot["required"])
+    group = "change" if count == 1 else "changes"
+    server = _screen_text(snapshot["host_name"])
+    lines = [f"{server} · {count} {group}"]
+    if snapshot.get("held"):
+        lines.append(f"Other changes held separately: {len(snapshot['held'])}.")
+    details = [server]
+    for index, (kind, identity, name, version, digest) in enumerate(components, 1):
+        name, version, identity = map(_screen_text, (name, version, identity))
+        if sum(_screen_text(row[2]) == name and row[0] == kind for row in components) > 1:
+            name += f" ({identity})"
+        label = labels.get(kind, kind)
+        if kind != "Application release" and version:
+            label += " " + version
+        lines.append(f"{index}. {name} - {label}")
+        details.extend((f"{name} - {identity}", f"SHA-256 {digest}"))
+    lines.append("Allow only this list to run here. Your future policy stays the same.")
+    while True:
+        choice = _select("Release review", lines, [("back","Keep on hold"),
+                         ("approve","Approve this list"), ("d","Inspect details")], review=True)
+        if choice != "d":
+            return choice == "approve"
+        _select("Release details", details, [("back","Back to the list")])
+
+
+def _console_read(config):
+    if not os.path.isfile(config["key_file"]) or not os.path.isfile(config["token_file"]):
+        return {"state": "Setup incomplete. Connect this console with your setup command."}
+    if _terminal_ui():
+        print("\r\033[2KChecking releases...", end="", flush=True)
+    else:
+        print("Checking releases...", flush=True)
+    try:
+        private = _load_private_key(config["key_file"])
+        body = _read_pending(config, _load_approval_token(config), _public_key_hex(private))
+        snapshot = _selected_release_snapshot(body, config)
+        count, other = len(snapshot["required"]), len(snapshot["held"])
+        pending = (f"{count} change{'s' if count != 1 else ''} to review here." if count else
+                   "No changes waiting here.")
+        if other:
+            pending += f" {other} elsewhere or unassigned."
+        if snapshot["unbound"]:
+            pending = "Some changes have no verified server. Check Release review before signing."
+        host = next(row for row in body["launchers"] if isinstance(row,dict) and
+                    row.get("launcher_host_id") == snapshot["host_id"])
+        age = host.get("report_age_seconds")
+        connection = ("Server reported at " + time.strftime("%H:%M:%S", time.localtime(time.time() - age))
+                      if type(age) is int and 0 <= age < 12 else
+                      "Server report delayed" if type(age) is int and age >= 12 else "Server report unavailable")
+        return {"state": "Workspace connected · " + time.strftime("%H:%M:%S") + " · " + connection, "pending": pending,
+                "name": _screen_text(snapshot["host_name"]), "count": count}
+    except RuntimeError as exc:
+        return {"state": _screen_text(exc)}
+    except Exception:
+        return {"state": "Release check unavailable. Check local key access and refresh."}
+    finally:
+        if _terminal_ui():
+            print("\r\033[2K", end="", flush=True)
+
+
+def _console_context(home, config, report):
+    workspace = _screen_text(config.get("workspace_username")) or "Workspace not linked"
+    name = report.get("name") or _screen_text(config.get("server_name")) or "Server unconfirmed"
+    lines = [f"{workspace}  /  {name}", "Policy: " + _policy_description(home, config),
+             report["state"], report.get("pending", "Pending changes unknown.")]
+    if os.path.exists(_path(home, "approval-watcher.pid")):
+        lines.append("Older signer may still be running. See Diagnostics.")
+    return lines
+
+
+def _confirm_automatic(config):
+    workspace = _screen_text(config.get("workspace_username")) or "this workspace"
+    what = [
+        "Automatic approval for " + workspace,
+        "This key signs every waiting and future release for ALL servers. Apps can change without your review.",
+        "Closing this menu leaves Auto running. Stop Auto prevents future signing only.",
+    ]
+    columns, rows = shutil.get_terminal_size()
+    width = max(24, min(76, columns - 1))
+    lines = [textwrap.fill(line, width) for line in what]
+    if not _terminal_ui() or sum(line.count("\n")+1 for line in lines) + 9 > rows:
+        print("\n" + "\n".join(lines))
+        return _ask("Type AUTO to allow this, or press Enter to go back") == "AUTO"
+    text = ""
+    try:
+        sys.stdout.write("\033[?1049h")
+        while True:
+            header = "\n\n".join([_col(lines[0], "b"), *lines[1:]])
+            sys.stdout.write("\033[H\033[2J" + header + "\n\nType AUTO to confirm\n" +
+                             "Enter Select  Esc Back  Q Quit\n> " + text)
+            sys.stdout.flush()
+            key = _navigation_key(typing=True)
+            if key == "quit":
+                raise _QuitConsole()
+            if key == "back":
+                return False
+            if key == "enter":
+                return text == "AUTO"
+            if key == "erase":
+                text = text[:-1]
+            elif len(key) == 1 and key.isprintable() and len(text) < 8:
+                text += key
+    finally:
+        sys.stdout.write("\033[?1049l")
+        sys.stdout.flush()
+
+
+def _choose_policy(home, config, report, choice):
+    workspace = _screen_text(config.get("workspace_username")) or "this workspace"
+    if choice == "5":
+        choice = _select("Approval policy", [workspace, _policy_description(home, config)], [
+            ("manual", "Review each change"),
+            ("auto", "Automatically approve all servers"),
+            ("allowlist", "Use an approved list")])
+    if choice == "auto":
+        if _worker_busy(home):
+            return "A background check is already running. No second signer was started."
+        if not _confirm_automatic(config):
+            return "Cancelled. Your policy is unchanged."
+    elif choice == "allowlist":
+        print("Only listed releases can be signed during checks. This ends automatic approval.")
+        print("Add one reviewed SHA-256 per line in " + config["allowlist_file"])
+        if not _ask_yes_no("Use the approved list"):
+            return "Cancelled. Your policy is unchanged."
+    elif choice != "manual":
+        return "Your policy is unchanged."
+    _change_policy(home, config, choice)
+    return None
+
+
+def _watch_policy(home, config):
+    """Keep scripted Watch on the reviewed choice. Never follow a policy change into signing."""
+    while _same_policy(config, _load_config(home)):
+        if config.get("policy") == "allowlist":
+            with _console_guard(home, "approval-change") as acquired:
+                if not acquired or not _same_policy(config, _load_config(home)):
+                    return 1
+                result = approve_pending(config, once=True)
+        else:
+            result = approve_pending(config, once=True)
+        if result:
+            return result
+        _sleep(config)
+    print("Watch stopped. The workspace or approval policy changed.")
+    return 0
+
+
+def _watch_reviews(home, config):
+    if config.get("policy") == "auto":
+        return "Switch to Manual before watching for decisions. Auto can sign without review."
+    while True:
+        report = _console_read(config)
+        rows = _console_context(home, config, report)
+        rows.append("Stays open for new releases. You decide before signing. Back stops watching.")
+        if not _terminal_ui():
+            print("\n".join(rows))
+            print("Ctrl-C to go back.")
+            if report.get("count"):
+                _review_selected_releases(config)
+            if "count" not in report:
+                return report["state"]
+            _sleep(config)
+            continue
+        action = _select("Watching releases", rows, [("back", "Stop watching"), ("3", "Review now"),
+                         ("r", "Refresh")], timeout=max(5, int(config["interval"])))
+        if action == "back":
+            return "Stopped watching. Approval policy unchanged."
+        if action == "3":
+            _review_selected_releases(config)
+
+
+def _tools_menu(home, config):
+    choice = _select("Server & diagnostics", [
+        "This key stays here. For independent review keep it on a separate computer.",
+        "Automatic approval gives up that review for all servers in this workspace."], [
+        ("7", "Connection and key details"), ("1", "Connect this console"),
+        ("6", "Start installed server" if os.path.isfile(config["launcher_file"]) else "Install and start here"),
+        ("2", "Sign one challenge or release"), ("back", "Back")])
+    return choice
+
+
+def _show_diagnostics(home, config):
+    print("\nTrust Console details")
+    print(f"  Protected directory: {home}")
+    print(f"  Server reference: {_screen_text(config.get('launcher_host_id')) or 'unavailable'}")
+    print(f"  Local key: {'present' if os.path.isfile(config['key_file']) else 'missing'}")
+    print(f"  Credential file: {'present' if os.path.isfile(config['token_file']) else 'missing'}")
+    print(f"  Launcher: {'installed' if os.path.isfile(config['launcher_file']) else 'not installed'}")
+    print(f"  Decisions: {config.get('log') or 'file logging off'}")
+    print("The private Ed25519 key stays here. Approvals sign the exact SHA-256 for each release.")
+    if os.path.exists(_path(home, "approval-watcher.pid")):
+        print("An older background signer may ignore the new policy. Check the original --watch process")
+        print("and stop it on this computer. Only remove the old PID file after verifying it stopped.")
+    print("Keep credentials, install commands and private keys out of support messages.")
+    if _terminal_ui():
+        _ask("Enter to go back")
 
 
 def interactive_menu(home, config, source_script):
     _enable_ansi()
+    report = _console_read(config)
+    message = ""
     while True:
-        _status(home, config)
-        print("\n  1) Guided trust setup")
-        print("  2) Sign one challenge or release hash")
-        print("  3) Review pending releases once")
-        print("  4) Watch for pending releases")
-        print("  5) Choose approval policy")
-        if os.path.isfile(config["launcher_file"]):
-            print("  6) Run installed launcher on this machine")
-        else:
-            print("  6) Install and run launcher on this machine")
-        print("  7) Show security model")
-        print("  0) Quit")
-        choice = _ask("Choose", "0").lower()
         try:
+            ready = os.path.isfile(config["key_file"]) and os.path.isfile(config["token_file"])
+            policy = config.get("policy")
+            actions = ([("3", "Review waiting changes"), ("r", "Refresh")] if report.get("count")
+                       else [("r", "Refresh"), ("3", "Review waiting changes")])
+            if ready:
+                if policy == "auto":
+                    actions.insert(0, ("manual", "Stop Auto · review manually"))
+                else:
+                    actions.append(("4", "Watch for new changes"))
+                if policy != "auto" or not _worker_busy(home):
+                    actions.append(("auto", "Automatic approval..."))
+                actions.extend([("5", "Approval choices"), ("7", "Server & diagnostics")])
+            else:
+                actions = [("1", "Connect this console"), ("r", "Refresh"), ("7", "Server & diagnostics")]
+            lines = _console_context(home, config, report)
+            if message and message not in lines:
+                lines.insert(1, message)
+            choice = _select("Trust Console", lines, actions)
+            message = ""
+            if choice == "7":
+                choice = _tools_menu(home, config)
+                if choice == "back":
+                    continue
+                if choice == "7":
+                    _show_diagnostics(home, config)
+                    continue
             if choice == "1":
                 complete = guided_setup(home, config, source_script)
                 if complete.get("install_token") and _ask_yes_no(
-                    "Install the launcher on this same machine now (keep the approval key on a separate admin machine for the strongest veto)",
-                    False,
-                ):
+                    "Install and start on this machine? Keep the key separate for independent review", False):
                     install_launcher(home, config, run_after=True)
+                report = _console_read(config)
             elif choice == "2":
                 value = _ask("64-character challenge or release hash").lower()
-                print("Signature:\n  " + _sign(_load_private_key(config["key_file"]), value))
+                if value:
+                    print("Signature:\n  " + _sign(_load_private_key(config["key_file"]), value))
+                    if _terminal_ui():
+                        _ask("Enter to go back")
             elif choice == "3":
-                approve_pending(config, once=True)
+                # The interactive Review action always asks about this server.
+                # --once still uses the configured policy for scripted checks.
+                _review_selected_releases(config)
+                report = _console_read(config)
             elif choice == "4":
-                approve_pending(config, once=False)
-            elif choice == "5":
-                _choose_policy(config)
-                _save_config(home, config)
-                _prepare_approval_automation(home, config)
+                message = _watch_reviews(home, config)
+                report = _console_read(config)
+            elif choice in ("5", "auto", "manual", "allowlist"):
+                message = _choose_policy(home, config, report, choice)
+                if message is None:
+                    message = "Approval choice saved."
+                    report = _console_read(config)
             elif choice == "6":
                 _review_selected_releases(config)
                 run_or_install_launcher(home, config)
-            elif choice == "7":
-                print("\nThe private Ed25519 key stays in this directory. Infraveil receives only the public key and signatures over exact SHA-256 hashes.")
-                print("Manual and allowlist policies preserve a customer veto. Auto policy intentionally gives that veto up while enabled.")
-                print("For the strongest boundary, keep this console on an admin workstation and run the launcher on a different server.\n")
-            elif choice in {"0", "q", "quit", "exit"}:
+            elif choice == "r":
+                if os.path.exists(_config_path(home)):
+                    config.clear()
+                    config.update(_load_config(home))
+                report = _console_read(config)
+            elif choice in {"0", "q", "back", "quit", "exit"}:
                 return 0
+        except (_QuitConsole, EOFError):
+            return 0
         except KeyboardInterrupt:
-            print("\nCancelled.")
+            message = "Cancelled. Refresh to see any completed approvals."
         except Exception as exc:
-            print(_col(f"ERROR: {exc}", "r"))
+            report = {"name": report.get("name"), "state": _screen_text(exc) if isinstance(exc, RuntimeError)
+                      else "This step could not finish. Check Diagnostics and refresh."}
+            if os.path.isfile(_config_path(home)):
+                saved = _load_config(home)
+                config.clear()
+                config.update(saved)
 
 
 def _run_state_aware_default(home, config, source_script):
@@ -2303,7 +2843,7 @@ def _run_state_aware_default(home, config, source_script):
 def _parser():
     parser = argparse.ArgumentParser(description="Infraveil Trust Console")
     parser.add_argument("--home", help="managed console directory (default: ./infraveil-control)")
-    parser.add_argument("--menu", action="store_true", help="open the advanced numbered trust console")
+    parser.add_argument("--menu", action="store_true", help="review releases and manage approval choices")
     parser.add_argument("--setup", action="store_true", help="complete guided dashboard bootstrap")
     parser.add_argument("--genkey", action="store_true", help="generate the local approval key and exit")
     parser.add_argument("--out", help="private-key output path for --genkey")
@@ -2352,7 +2892,21 @@ def main(argv=None):
         print("Run this file again to review approvals or install the launcher.")
         return 0 if complete else 1
     if args.once or args.watch:
-        return approve_pending(config, once=args.once)
+        if args.watch and os.environ.get("INFRAVEIL_APPROVAL_SESSION"):
+            return _managed_approvals(home, os.environ["INFRAVEIL_APPROVAL_SESSION"])
+        _require_automatic_consent(home, config)
+        if config.get("policy") == "auto":
+            if args.watch and not args.once and _worker_busy(home):
+                raise RuntimeError("An approval worker is already running. Refresh in --menu.")
+            if args.watch and not args.once:
+                return _managed_approvals(home, config["auto_session"])
+            with _console_guard(home, "approval-change") as acquired:
+                if not acquired or not _same_policy(config, _load_config(home)):
+                    raise RuntimeError("Another check is in progress or the policy changed. Refresh in --menu.")
+                return approve_pending(config, once=True)
+        if args.watch and not args.once:
+            return _watch_policy(home, config)
+        return approve_pending(config, once=True)
     if args.install_launcher:
         _review_selected_releases(config)
         return install_launcher(home, config, run_after=not args.no_run)
@@ -2362,6 +2916,9 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
+    except _QuitConsole:
+        print("Release review closed.")
+        raise SystemExit(0)
     except KeyboardInterrupt:
         print("\nStopped. No unsigned release was approved.")
         raise SystemExit(130)

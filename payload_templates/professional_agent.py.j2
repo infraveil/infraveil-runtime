@@ -411,6 +411,7 @@ class OutboundRecord:
         response_body request_body size bytes content_length duration_ms latency_ms capture
         healthy alive health restart health_check health_path health_observed_at health_failures
         restart_count manager rss_bytes runtime_mode starter_checks checks check observed_at service
+        starter_response_protocol starter_response_check elapsed_ms
         services manifest routes port port_allocation ports assigned preferred changed mode gateway
         recovery phase cause attempts limit retry_at next_action repair action state started_at
         reported_at cached_at cached_versions cache_present promoted active_payload_hash
@@ -445,6 +446,7 @@ class OutboundRecord:
         burst_agent_capacity process_rss_bytes command_protocol_version protocol_version
         waf rate limited decoy failed pid port gateway_listen gateway_port preferred assigned
         health_failures restart_count service_count rss_bytes app_restart_protocol gateway_protection_version
+        starter_response_protocol elapsed_ms
         event_delivery_observation_version gateway_counter_version last_control_revision interval
         rate_limit_rpm rate_limit_burst event_queue_size event_drop_count event_retry_count
         event_delivery_failure_count event_delivery_consecutive_failures
@@ -1988,6 +1990,9 @@ def heartbeat(*, on_retry=None):
             continuity_allowed=data.get("billing_continuity_allowed") is True,
             runtime_stop_required=False,
         )
+    if (data.get("starter_response_check") and data.get("client_id") == CLIENT_ID and data.get("agent_id") == AGENT_ID
+            and data.get("command") == "maintain" and not data.get("app_restart") and not data.get("cache_purge_requested")):
+        _accept_response_check(data["starter_response_check"])
     if data.get("app_restart") and _restart_managed_application(data["app_restart"]):
         return {**data, "report_app_restart": True}
     return data
@@ -6657,6 +6662,29 @@ _STARTER_READS = (
 )
 _STARTER_PREFLIGHTS = ('/api/orders', '/api/auth/login', '/api/demo-error')
 _starter_observation = None
+_response_request = None
+_response_snapshot = None
+_response_seen = ()
+
+
+def _accept_response_check(offer):
+    """Queue only a read of this exact starter, never an operator-supplied path."""
+    global _response_request, _response_seen
+    if (not isinstance(offer, dict) or set(offer) != {'request_id', 'gateway_port', 'agent_pid',
+            'host_id', 'service', 'instance', 'payload_hash'} or not _starter_observation
+            or not _starter_check_report() or not isinstance(offer.get('request_id'), str)
+            or not re.fullmatch('[0-9a-f]{32}', offer['request_id'])):
+        return
+    generation, name, process, startup = _starter_observation
+    now = time.monotonic()
+    if (offer['request_id'] in _response_seen or _response_request and now - _response_request[0] < 55
+            or offer['host_id'] != LAUNCHER_HOST_ID or offer['agent_pid'] != os.getpid()
+            or not _current_payload_hash or offer['payload_hash'] != _current_payload_hash
+            or offer['service'] != name or offer['instance'] != startup['instance']
+            or offer['gateway_port'] != startup['gateway_port']):
+        return
+    _response_seen = (*_response_seen[-15:], offer['request_id'])
+    _response_request = (now, generation, process, dict(offer))
 
 
 def _starter_check_report():
@@ -6667,7 +6695,11 @@ def _starter_check_report():
     if (generation != _service_generation or _service_processes.get(name) is not process
             or process.poll() is not None or evidence['instance'] != getattr(process, '_iv_instance', None)):
         return {}
-    return {'starter_checks': evidence}
+    report = {'starter_checks': evidence, 'starter_response_protocol': 1}
+    recent = _response_snapshot
+    if (recent and recent[0] is process and recent[1] == generation and time.monotonic() - recent[2] < 60):
+        report['starter_response_check'] = recent[3]
+    return report
 
 
 def _starter_check_target(manifest, listen, listener):
@@ -6729,10 +6761,37 @@ async def _starter_check_once(session, port, method, path):
     return outcome
 
 
+async def _requested_starter_reads(request, current, listen):
+    global _response_snapshot
+    from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, ClientError, TCPConnector
+    issued, generation, proc, offer = request
+    checks = []
+    async with ClientSession(timeout=ClientTimeout(total=3, connect=1),
+            headers={'User-Agent': 'Infraveil-Starter-Check/1', 'Accept': 'application/json'},
+            trust_env=False, auto_decompress=False, cookie_jar=DummyCookieJar(),
+            connector=TCPConnector(limit=1, force_close=True)) as http:
+        for path in _STARTER_READS:
+            if (not current(proc) or time.monotonic() - issued >= 30 or listen != offer['gateway_port']
+                    or offer['instance'] != getattr(proc, '_iv_instance', None)
+                    or offer['payload_hash'] != _current_payload_hash or offer['host_id'] != LAUNCHER_HOST_ID):
+                return
+            started = time.monotonic()
+            try:
+                item = await _starter_check_once(http, listen, 'GET', path)
+            except ClientError:
+                item = {'path': path.partition('?')[0], 'method': 'GET', 'status': 0, 'ok': False}
+            if not current(proc):
+                return
+            item['elapsed_ms'] = round((time.monotonic() - started) * 1000)
+            checks.append(item)
+            _response_snapshot = (proc, generation, issued, {'request_id': offer['request_id'], 'checks': list(checks)})
+            await asyncio.sleep(.12)
+
+
 async def _check_starter_routes(manifest, listen, listener, generation):
     global _starter_observation
     from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, ClientError, TCPConnector
-    previous = None
+    previous = handled = None
     name = _starter_check_target(manifest, listen, listener)
     if not name:
         return
@@ -6767,6 +6826,11 @@ async def _check_starter_routes(manifest, listen, listener, generation):
                 _starter_observation = (generation, name, proc, report)
                 report_log('[STARTER_CHECK] %s of %s route checks passed through the local gateway.' %
                            (sum(item['ok'] for item in checks), len(checks)))
+        requested = _response_request
+        if (requested and requested is not handled and requested[1] == generation and requested[2] is proc
+                and proc is previous and current(proc) and time.monotonic() - requested[0] < 5):
+            handled = requested
+            await _requested_starter_reads(requested, current, listen)
         await asyncio.sleep(1.0)
 
 
