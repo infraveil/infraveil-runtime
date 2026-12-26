@@ -263,6 +263,9 @@ def _load_audit_chain():
 
 def _append_local_audit(event, **fields):
     global _audit_chain_head, _audit_chain_seq
+    journal = globals().get("_outbound_log")
+    if journal is not None:
+        journal.log(event, fields=fields)
     try:
         with _audit_chain_lock:
             seq = _audit_chain_seq + 1
@@ -370,6 +373,371 @@ HTTP.headers.update({
     "User-Agent": f"Infraveil-Agent/{AGENT_VERSION} (+https://infraveil.com; machine-client)",
     "Accept": "application/json, text/plain;q=0.9, */*;q=0.8",
 })
+
+# BEGIN shared inspection projection
+class OutboundRecord:
+    """Closed, bounded disclosure. Unknown text and dynamic keys are never copied."""
+
+    hidden = "[redacted]"
+    routes = frozenset((
+        "/agent/heartbeat", "/agent/log", "/agent/network-event", "/agent/security-event",
+        "/agent/security-policy", "/agent/hash-verify", "/agent/secureportal", "/report",
+        "/launcher/sync", "/launcher/control", "/launcher/offline",
+        "/launcher/agent/fetch", "/launcher/self-source",
+    ))
+    # Name visibility and value visibility are deliberately separate decisions.
+    fields = frozenset("""
+        client_id agent_id launcher_host_id host_id agent_ids app_id workspace_id
+        agent_version launcher_version runtime_version version payload_version agent_source_hash
+        launcher_source_hash source_hash host_fingerprint hostname platform system release machine python
+        metrics cpu memory disk cpu_percent memory_percent disk_percent used_mb total_mb available_mb
+        source_hash_present host_fingerprint_present lock_present state_writable agents_tracked cached_agents
+        sync_failure_count running has_cached_payload crash_count current_agents safe_agent_capacity
+        burst_agent_capacity rating limiting_resource gateway_observations process_rss_bytes command_protocol_version
+        target_type target_id instance replacement_instance app_restart_result protocol_version device_health
+        reported_usage runtime runtime_status usage system_metrics audit_chain head seq
+        audit event audit_tail local_audit_tail message detail detail_type name reason error
+        event_type event_id event_hash level label code source id trace_id request_id timestamp
+        agent_capabilities launcher_capabilities capabilities runtime_dependencies service_count
+        app_restart_protocol app_restart_host pid launch_command_id control_plane_online
+        payload_hash payload_started_at payload_cache payload_mode payload_detached_ok payload_detached_note
+        gateway_alive gateway_enabled gateway_listen gateway_port gateway_protection_version
+        gateway_rate_revision gateway_rate_counts gateway_listening_port evaluated exceeded until
+        gateway_policy_groups gateway_counter_version gateway_minute gateway_minutes
+        gateway_counters gateway_coverage gateway_report gateway_reports traffic minute minutes run_id full
+        requests allowed blocked denied signals inspected points scored waf rate limited decoy failed
+        network security pipeline telemetry decision decision_reason status status_code upstream_status
+        method url uri path route query params headers ip country user_agent response payload data body
+        response_body request_body size bytes content_length duration_ms latency_ms capture
+        healthy alive health restart health_check health_path health_observed_at health_failures
+        restart_count manager rss_bytes runtime_mode starter_checks checks check observed_at service
+        services manifest routes port port_allocation ports assigned preferred changed mode gateway
+        recovery phase cause attempts limit retry_at next_action repair action state started_at
+        reported_at cached_at cached_versions cache_present promoted active_payload_hash
+        promoted_payload_hash rollback_available known_good_available last_payload_hash
+        protected_workloads command command_id commands command_results command_result result
+        receipt result_id acknowledgements completed_at success ok agent_commands
+        last_control_revision last_control_epoch revision since timeout interval
+        event_queue_size event_drop_count event_drop_counters event_retry_count event_delivery_failure_count
+        event_delivery_last_success_ts event_delivery_last_failure_ts event_delivery_consecutive_failures
+        event_delivery_observation_version event_delivery_worker_alive runtime_observed_at
+        waf_revision waf_mode security_revision policy rate_limit_enabled rate_limit_rpm rate_limit_burst
+        rate_limit_enforcement_mode auto_block_enabled running_agents agents tracked_agents
+        agent_cache_purge_acks cache_purge_ack capacity_diagnostic update_state
+        shell env environment argv start install build output stdout stderr log logs content files
+        nested list items rows fields context extra details request response_headers
+        authorization cookie cookies credentials token secret password passwd api_key access_token
+        refresh_token client_secret signature nonce session session_id private_key approval_id
+        agent_token launcher_token install_token
+    """.split())
+    flags = frozenset("""
+        ok success enabled verified full changed healthy alive gateway_alive gateway_enabled
+        control_plane_online cache_present promoted rollback_available known_good_available
+        payload_detached_ok event_delivery_worker_alive rate_limit_enabled auto_block_enabled
+        source_hash_present host_fingerprint_present lock_present state_writable running has_cached_payload
+    """.split())
+    numbers = frozenset("""
+        status status_code upstream_status size bytes content_length duration_ms latency_ms
+        cpu memory disk cpu_percent memory_percent disk_percent used_mb total_mb available_mb
+        attempts limit seq minute requests allowed blocked denied signals inspected points scored
+        gateway_listening_port evaluated exceeded since until
+        agents_tracked cached_agents sync_failure_count crash_count current_agents safe_agent_capacity
+        burst_agent_capacity process_rss_bytes command_protocol_version protocol_version
+        waf rate limited decoy failed pid port gateway_listen gateway_port preferred assigned
+        health_failures restart_count service_count rss_bytes app_restart_protocol gateway_protection_version
+        event_delivery_observation_version gateway_counter_version last_control_revision interval
+        rate_limit_rpm rate_limit_burst event_queue_size event_drop_count event_retry_count
+        event_delivery_failure_count event_delivery_consecutive_failures
+        started_at reported_at cached_at health_observed_at observed_at payload_started_at
+        runtime_observed_at event_delivery_last_success_ts event_delivery_last_failure_ts
+    """.split())
+    enums = {
+        "method": ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"),
+        "level": ("INFO", "WARN", "WARNING", "DEBUG", "ERR", "ERROR", "FATAL", "OK", "TRACE", "SECURITY", "CRITICAL"),
+        "state": ("requested", "queued", "accepted", "running", "succeeded", "failed", "cancelled"),
+        "target_type": ("agent","launcher"),
+        "limiting_resource": ("cpu","memory","disk","network","unknown"),
+        "command": ("restart", "stop", "update", "maintain", "doctor", "restart-app", "capacity-diagnostic", "restart-agents", "stop-agents"),
+        "status": ("online", "offline", "completed", "failed", "cancelled", "acknowledged", "queued", "expired", "succeeded"),
+        "payload_mode": ("process", "external-process", "idle", "starting", "stopped"),
+        "health_check": ("http", "process", "none"), "manager": ("agent", "systemd"),
+        "mode": ("automatic", "static", "manual"), "phase": ("blocked", "retrying", "repairing", "running"),
+        "decision": ("allow", "block", "ratelimit", "honeypot", "deny"),
+        "waf_mode": ("simulate", "enforce", "off"),
+        "rate_limit_enforcement_mode": ("enforce", "observe", "disabled"),
+    }
+    headers_known = frozenset("""
+        host user-agent accept accept-language accept-encoding connection content-type content-length
+        content-encoding cache-control if-none-match if-modified-since transfer-encoding date
+        x-infraveil-signature-version x-infraveil-signature x-infraveil-nonce x-infraveil-timestamp
+        x-infraveil-approval x-infraveil-edge x-infraveil-workspace-id x-infraveil-csrf
+        x-payload-hash x-payload-signature x-payload-customer-approval
+        authorization proxy-authorization cookie set-cookie x-api-key x-auth-token x-request-id
+        x-csrf-token x-session-token x-forwarded-for x-forwarded-proto x-real-ip via referer origin
+        x-infraveil-response-signature x-infraveil-response-timestamp x-infraveil-response-code x-infraveil-response-signature-version x-payload-ed25519
+    """.split())
+    categories = frozenset("""
+        launcher_started launcher_doctor agent_doctor agent_error agent_payload_fetched
+        agent_payload_fetch_failed agent_payload_rate_limited capacity_diagnostic
+        agent_candidate_started agent_candidate_promoted agent_candidate_rolled_back
+        agent_candidate_rollback_failed agent_crash_loop_suspended launcher_self_update
+        control_plane_unavailable control_plane_restored control_plane_reachable_locked
+        payload_verified payload_hash_rejected payload_cached payload_cache_promoted
+        payload_candidate_activated cached_payload_rejected runtime_recovery runtime_retry_authorized
+        security_policy_sync_failed launcher_runtime_cache_purged agent_runtime_cache_purged
+        agent_candidate_containment_failed agent_candidate_promotion_failed agent_customer_approval_rejected
+        agent_release_signature_rejected agent_runtime_cache_purge_failed agent_runtime_cache_purge_rejected
+        agent_runtime_cache_purge_stale agent_runtime_cache_purge_unacknowledged agent_shutdown
+        agent_started agent_stop_attempt_failed agent_stopped application_restart_failed application_restarted
+        candidate_command_result_deferred download_retry_time_pending external_manifest_loaded heartbeat_retries
+        launcher_runtime_cache_purge_failed launcher_runtime_cache_purge_rejected launcher_runtime_cache_purge_stale
+        manifest_loaded payload_candidate_stopped_without_lkg payload_customer_approval_rejected
+        payload_ed25519_rejected payload_signature_rejected service_started workspace_locked_continuity
+        workspace_locked_idle backoff cache_purge_failed cache_purge_rejected cache_purged crashed decrypted
+        fallback fallback_blocked fetch_error fetch_failed fetching node_stopped rejected rolled_back
+        spawn_error start_held stop_failed suspended wait
+        shutdown_result_acknowledged bootstrap startup shutdown doctor deploy download
+        sync start stop restart ready exit error warning failed running process_event
+        recovery gateway policy update agent launcher capacity audit heartbeat
+        security security_policy_cache network install runtime release info
+    """.split())
+
+    @classmethod
+    def address(cls, url):
+        try:
+            parts = urllib.parse.urlsplit(url)
+            host = parts.hostname
+            if host in ("127.0.0.1", "localhost", "::1", "api.infraveil.com", "infraveil.com", "portal.infraveil.com") and parts.scheme in ("http", "https"):
+                addr = ("[::1]" if host == "::1" else host) + ((":" + str(parts.port)) if parts.port else "")
+                return parts.scheme + "://" + addr
+        except (ValueError, TypeError, AttributeError):
+            pass
+        return cls.hidden
+
+    @classmethod
+    def headers(cls, source):
+        result = {}
+        for index, (name, value) in enumerate(source.items()):
+            if index >= 64:
+                result["[additional headers]"] = "[omitted]"
+                break
+            key = name.lower() if isinstance(name, str) else ""
+            label = name if key in cls.headers_known else "[header %d]" % (index + 1)
+            v = value if isinstance(value, str) and len(value) <= 160 else ""
+            keep = (
+                key == "content-type" and v.lower() in ("application/json", "application/json; charset=utf-8", "application/octet-stream", "text/plain") or
+                key == "content-length" and re.fullmatch(r"[0-9]{1,10}", v) or
+                key == "accept" and v in ("application/json", "*/*", "application/json, text/plain;q=0.9, */*;q=0.8") or
+                key == "accept-encoding" and re.fullmatch(r"(?:gzip|deflate|br|zstd|identity)(?:, *(?:gzip|deflate|br|zstd|identity))*", v) or
+                key == "connection" and v.lower() in ("keep-alive", "close") or
+                key == "x-infraveil-signature-version" and v in ("1", "2") or
+                key == "x-infraveil-timestamp" and re.fullmatch(r"[0-9]{10}", v) or
+                key == "host" and cls.address("https://" + v) == "https://" + v or
+                key == "user-agent" and re.fullmatch(r"Infraveil-(?:Agent|Launcher)/[0-9.]{1,24} \(\+https://infraveil\.com; machine-client\)", v)
+            )
+            result[label] = v if keep else cls.hidden
+        return result
+
+    @classmethod
+    def query(cls, raw):
+        if not raw:
+            return ""
+        if not isinstance(raw, str) or len(raw) > 4096:
+            return "[omitted]"
+        try:
+            pairs = urllib.parse.parse_qsl(raw, keep_blank_values=True, max_num_fields=32)
+            return urllib.parse.urlencode([(k if k in cls.fields else "field", cls.hidden) for k, _ in pairs])
+        except (ValueError, TypeError):
+            return "[omitted]"
+
+    @classmethod
+    def snapshot(cls, value):
+        # Limits apply while walking, before serialization. Opaque content,
+        # names, secrets and user-controlled prose are never copied by default.
+        budget = [280]
+        omitted = [0]
+        def project(item, key="", depth=0):
+            budget[0] -= 1
+            if depth > 8 or budget[0] < 0:
+                omitted[0] += 1
+                return "[omitted]"
+            if key in {"env", "environment", "headers", "response_headers", "cookies", "credentials",
+                       "secret", "token", "access_token", "api_key", "password", "argv",
+                       "body", "content", "files", "log", "logs", "output", "stdout", "stderr"}:
+                return cls.hidden
+            if isinstance(item, dict):
+                result = {}
+                for i, (name, child) in enumerate(item.items()):
+                    if i >= 80 or budget[0] <= 0:
+                        omitted[0] += len(item)-i
+                        result["[more fields]"] = "[omitted]"
+                        break
+                    field = name if name in cls.fields and key not in ("services", "running_agents", "agents") else ""
+                    # Parent credentials stay opaque even if a nested property
+                    # happens to be a valid measurement name.
+                    opaque = not field and key not in ("services", "running_agents", "agents", "ports")
+                    # A dynamic name can also be a sensitive field. Treat both
+                    # cases as opaque, even if it contains valid-looking metrics.
+                    if not isinstance(name, str) or len(name) > 100 or re.search(
+                        r"(auth|password|passwd|credential|secret|token|cookie|session|signature|nonce|private|key|bearer|headers|environment)",
+                        name, re.I
+                    ) or field in {"client_id", "agent_id", "launcher_host_id", "host_id", "workspace_id", "env",
+                                 "session_id", "private_key", "approval_id", "agent_token", "launcher_token",
+                                 "install_token", "refresh_token", "signature", "password", "url", "uri", "path",
+                                 "query", "route", "message", "error", "name", "reason", "request_body", "response_body"}:
+                        opaque = True
+                    result[field or "[field %d]" % (i+1)] = cls.hidden if opaque else project(child, field, depth+1)
+                return result
+            if isinstance(item, (tuple, list)):
+                rows = []
+                for i, child in enumerate(item):
+                    if i >= 16 or budget[0] <= 0:
+                        omitted[0] += len(item)-i
+                        rows.append("[omitted]")
+                        break
+                    rows.append(project(child, "", depth+1))
+                return rows
+            if item is None:
+                return None
+            if key in cls.flags and type(item) is bool:
+                return item
+            if key in cls.numbers and type(item) in (int, float) and 0 <= item <= 10**14:
+                return item
+            if isinstance(item, str) and len(item) <= 48:
+                if item in cls.enums.get(key, ()):
+                    return item
+                if key in ("agent_version", "launcher_version", "runtime_version") and re.fullmatch(r"v?[0-9]{1,4}(?:\.[0-9]{1,4}){1,4}", item):
+                    return item
+                if key == "event" and item in cls.categories:
+                    return item
+            return cls.hidden
+        return {"value": project(value), "redacted": True, "omitted": omitted[0],
+                "limits": {"depth":8, "fields":80, "items":16, "nodes":280}}
+
+    @classmethod
+    def event(cls, label, level="INFO", fields=None):
+        kind = label.lower().replace(" ", "_") if isinstance(label, str) and len(label) < 64 else ""
+        kind = kind if kind in cls.categories else "runtime"
+        severity = level if level in cls.enums["level"] else "INFO"
+        return {"kind":"runtime_log", "event":kind, "level":severity,
+                "fields":cls.snapshot(fields or {}), "free_text":cls.hidden}
+# END shared inspection projection
+
+
+# BEGIN local inspection journal
+class _LocalInspection:
+    """Linux only. A failed inspection write never blocks normal control traffic."""
+
+    limit = 2 * 1024 * 1024
+    max_record = 32 * 1024
+
+    def __init__(self, root, sender, identity):
+        self.root = root
+        self.sender = sender
+        self.lock = threading.Lock()
+        self.missed = 0
+        tag = str(identity)
+        if not re.fullmatch(r"[a-f0-9-]{8,64}", tag):
+            tag = hashlib.sha256(tag.encode()).hexdigest()[:16]
+        self.name = sender + "-" + tag + ".jsonl"
+
+    def _write(self, record):
+        import stat
+        if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+            return
+        flags = os.O_NOFOLLOW | os.O_DIRECTORY | os.O_RDONLY
+        encoded = json.dumps(record, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode() + b"\n"
+        if len(encoded) > self.max_record:
+            raise ValueError("Inspection row too large")
+        parent = os.open(self.root, flags)
+        try:
+            try:
+                os.mkdir("inspection", 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            folder = os.open("inspection", flags, dir_fd=parent)
+        finally:
+            os.close(parent)
+        try:
+            info = os.fstat(folder)
+            if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise PermissionError("Inspection directory must be private")
+            def append_file(create):
+                mode = os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CREAT
+                if create:
+                    mode |= os.O_EXCL
+                fd = os.open(self.name, mode, 0o600, dir_fd=folder)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+                        raise PermissionError("Expected a private inspection file")
+                    if st.st_size + len(encoded) > self.limit:
+                        return False
+                    if os.write(fd, encoded) != len(encoded):
+                        raise OSError("Short inspection write")
+                    return True
+                finally:
+                    os.close(fd)
+            if not append_file(False):
+                os.replace(self.name, self.name + ".1", src_dir_fd=folder, dst_dir_fd=folder)
+                if not append_file(True):
+                    raise OSError("Cannot rotate inspection file")
+        finally:
+            os.close(folder)
+
+    def store(self, **record):
+        with self.lock:
+            try:
+                self._write(dict(record, sender=self.sender, recorded_at=datetime.now(timezone.utc).isoformat(),
+                                 skipped_before=self.missed, redacted=True))
+                self.missed = 0
+            except Exception:
+                self.missed = min(1000000, self.missed + 1)
+
+    def log(self, event, level="INFO", fields=None):
+        try:
+            self.store(**OutboundRecord.event(event, level, fields))
+        except Exception:
+            pass
+
+    @staticmethod
+    def begin():
+        return datetime.now(timezone.utc).isoformat(), time.monotonic()
+
+    def observed(self, started_at, method, url, headers, fields, body=None, response=None, failure=None):
+        # The signed transport and response verification are untouched.
+        # Never forward exception text, request bodies or response content.
+        try:
+            started, tick = started_at
+            prepared = getattr(response if response is not None else failure, "request", None)
+            duration = round((time.monotonic()-tick)*1000, 3)
+            history = getattr(response, "history", None) or []
+            if history:
+                prepared = getattr(history[0], "request", None)
+            target = getattr(prepared, "url", None) or url
+            parts = urllib.parse.urlsplit(target)
+            path = parts.path if parts.path in OutboundRecord.routes else OutboundRecord.hidden
+            status = getattr(response, "status_code", None)
+            view = getattr(prepared, "headers", None)
+            query = OutboundRecord.query(parts.query)
+            if prepared is None and method == "GET" and not query:
+                query = OutboundRecord.query("&".join(str(k)+"=" for k in fields))
+            sent = None if method == "GET" else fields
+            if prepared is not None and method == "POST" and getattr(prepared, "body", None) != body:
+                sent = OutboundRecord.hidden
+            self.store(kind="http", started_at=started, elapsed_ms=duration, method=method,
+                       destination=OutboundRecord.address(target), path=path, query=query,
+                       headers=OutboundRecord.headers(view if view is not None else headers),
+                       request_view="prepared" if view is not None else "intended",
+                       body=OutboundRecord.snapshot(sent), body_bytes=len(body or b""),
+                       redirect_count=len(history), response_status=status if type(status) is int and 100<=status<600 else None,
+                       coverage="Attempt only. Delivery unconfirmed." if response is None else
+                       "Original request, final HTTP status. Excludes proxy additions and response verification.")
+        except Exception:
+            pass
+# END local inspection journal
+
+_outbound_log = _LocalInspection(_agent_root(), "agent", AGENT_ID)
 
 _payload_thread = None
 _payload_mode = "idle"
@@ -611,6 +979,10 @@ def _bounded_agent_log(message, limit=2048):
 
 def report_log(msg):
     safe_msg = _redact_runtime_log_message(msg)
+    journal = globals().get("_outbound_log")
+    if journal is not None and not safe_msg.startswith("[PROCESS_EVENT]"):
+        label = safe_msg.partition("]")[0].lstrip("[") if safe_msg.startswith("[") else "runtime"
+        journal.log(label, label if label in ("ERROR", "WARN", "INFO", "DEBUG") else "INFO")
     _write_boot_log(safe_msg)
     try:
         _enqueue_event_post("/agent/log", {
@@ -1340,7 +1712,16 @@ def _signed_post_json(path, payload, timeout=10):
     headers["Content-Type"] = "application/json"
     request_nonce = headers["X-Infraveil-Nonce"]
     resolved_timeout = timeout if isinstance(timeout, tuple) else (HTTP_CONNECT_TIMEOUT, timeout)
-    response = HTTP.post(f"{BASE_URL}{path}", headers=headers, data=body, timeout=resolved_timeout)
+    journal = globals().get("_outbound_log")
+    started = journal.begin() if journal else None
+    try:
+        response = HTTP.post(f"{BASE_URL}{path}", headers=headers, data=body, timeout=resolved_timeout)
+    except Exception as exc:
+        if journal:
+            journal.observed(started, "POST", f"{BASE_URL}{path}", headers, payload, body, failure=exc)
+        raise
+    if journal:
+        journal.observed(started, "POST", f"{BASE_URL}{path}", headers, payload, body, response)
     try:
         verify_response_signature(response, request_nonce, path)
     except RuntimeError as error:
@@ -1356,7 +1737,16 @@ def _signed_get(path, params=None, timeout=10):
     headers = _signed_headers("GET", path, params=params or {}, body_bytes=b"")
     request_nonce = headers["X-Infraveil-Nonce"]
     resolved_timeout = timeout if isinstance(timeout, tuple) else (HTTP_CONNECT_TIMEOUT, timeout)
-    response = HTTP.get(f"{BASE_URL}{path}", headers=headers, params=params or {}, timeout=resolved_timeout)
+    journal = globals().get("_outbound_log")
+    started = journal.begin() if journal else None
+    try:
+        response = HTTP.get(f"{BASE_URL}{path}", headers=headers, params=params or {}, timeout=resolved_timeout)
+    except Exception as exc:
+        if journal:
+            journal.observed(started, "GET", f"{BASE_URL}{path}", headers, params or {}, failure=exc)
+        raise
+    if journal:
+        journal.observed(started, "GET", f"{BASE_URL}{path}", headers, params or {}, response=response)
     verify_response_signature(response, request_nonce, path)
     return response
 
@@ -1407,6 +1797,47 @@ def _managed_process_rss(name, proc):
         # psutil.AccessDenied/NoSuchProcess must not discard a heartbeat.
         pass
     return None
+
+
+def _rate_identity(policy):
+    # Keep these fields aligned with security.policy_groups.RATE_FIELDS.
+    keys = ("rate_limit_enabled", "rate_limit_rpm", "rate_limit_burst", "rate_limit_burst_multiplier",
+            "rate_limit_enforcement_mode", "rate_limit_exempt_paths", "rate_limit_whitelisted_paths",
+            "rate_limit_bypass_ips", "auto_block_enabled", "auto_block_threshold",
+            "auto_block_window_seconds", "auto_block_duration_minutes", "whitelisted_ips")
+    values = {key: policy.get(key) for key in keys}
+    return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _applied_rate_revision():
+    # Called with _sec_lock. Reading from a cached policy is not a confirmation.
+    if _sec_policy_source != "control-plane" or not 0 <= time.time() - _sec_last_sync < 70:
+        return ""
+    return _rate_identity(_sec_policy)
+
+
+def _gateway_observation():
+    # One counter pair per current listener and rule. Never retain a caller,
+    # address or route. Do not attribute older requests to replacement settings.
+    with _sec_lock:
+        listener = globals().get("_serving_gateway")
+        if not listener or listener[0] != globals().get("_service_generation") or globals().get("_shutdown"):
+            _rate_observations.clear()
+            return {}
+        result = {"gateway_listening_port": listener[1]}
+        revision = _applied_rate_revision()
+        if not revision:
+            _rate_observations.clear()
+            return result
+        now = time.time()
+        watch = _rate_observations
+        if watch.get("listener") is not listener or watch.get("revision") != revision:
+            watch.clear()
+            watch.update(listener=listener, revision=revision, since=now, evaluated=0, exceeded=0)
+        result["gateway_rate_revision"] = revision
+        result["gateway_rate_counts"] = dict(since=watch["since"], until=now, evaluated=watch["evaluated"],
+                                             exceeded=watch["exceeded"])
+        return result
 
 
 def heartbeat(*, on_retry=None):
@@ -1484,6 +1915,7 @@ def heartbeat(*, on_retry=None):
         **_event_delivery_summary(),
         "runtime_observed_at": time.time(),
         "gateway_protection_version": 1,
+        **_gateway_observation(),
         "gateway_policy_groups": list((_sec_policy or {}).get("gateway_policy_groups") or []),
         "waf_revision": str(((_sec_policy or {}).get("compiled_waf") or {}).get("revision") or ""),
         "waf_mode": str(((_sec_policy or {}).get("compiled_waf") or {}).get("mode") or "off"),
@@ -1692,6 +2124,7 @@ except Exception as _policy_cache_exc:
     _write_boot_log(f"[SECURITY_POLICY_CACHE] ignored invalid cache: {_policy_cache_exc}")
 _sec_last_sync = 0
 _sec_lock = threading.Lock()
+_rate_observations = {}
 SECURITY_STATE_MAX_IDENTITIES = 50000
 SECURITY_STATE_MAX_PIPELINE_KEYS = 100000
 _sec_ip_hits = OrderedDict()
@@ -1770,6 +2203,8 @@ def _sync_security_policy(force=False):
                     for ip in list(_sec_honeypot_blocked):
                         if ip in whitelisted or _sec_honeypot_blocked[ip] <= now:
                             _sec_honeypot_blocked.pop(ip, None)
+                    if _rate_observations and _rate_observations.get("revision") != _rate_identity(next_policy):
+                        _rate_observations.clear()
                     _sec_policy = next_policy
                     _sec_policy_source = "control-plane"
                     _sec_last_sync = time.time()
@@ -2995,6 +3430,11 @@ def _rate_limit_decision(ip, path="/", policy=None):
 
         key = ip if enforcement == "enforce" else ("observe", ip)
         retry_after = _take_rate_token(_sec_rate_buckets,key,rpm/60.0,burst,now,SECURITY_STATE_MAX_IDENTITIES)
+        watch = globals().get("_rate_observations")
+        if watch and p is _sec_policy and watch["listener"] is globals().get("_serving_gateway"):
+            watch["evaluated"] += 1
+            if retry_after:
+                watch["exceeded"] += 1
 
         try:
             ab_window = max(1.0, float(p.get("auto_block_window_seconds", 60) or 60))
@@ -6346,7 +6786,7 @@ def _run_aiohttp_gateway(
         report_log(f"[INFO] External gateway startup policy gate satisfied by {policy_source}.")
     from aiohttp import web, ClientSession, ClientTimeout, WSMsgType, TCPConnector, DummyCookieJar
     from yarl import URL
-    global _GATEWAY_EDGE_SECRET
+    global _GATEWAY_EDGE_SECRET, _serving_gateway
     gateway = manifest.get("gateway") if isinstance(manifest.get("gateway"), dict) else {}
     nginx_identity = gateway.get("client_identity") == "nginx-credential-v2"
     if nginx_identity and (manifest.get("mode") != "external-process"
@@ -6927,10 +7367,15 @@ def _run_aiohttp_gateway(
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     runner = web.AppRunner(app, access_log=None, auto_decompress=False)
+    observed_listener = None
     try:
         loop.run_until_complete(runner.setup())
         site = web.SockSite(runner, listen_socket) if listen_socket is not None else web.TCPSite(runner, bind_host, listen, reuse_address=True)
         loop.run_until_complete(site.start())
+        # A reserved port and a live thread do not establish a serving socket.
+        if generation == globals().get("_service_generation") and not _shutdown:
+            observed_listener = (generation, listen)
+            _serving_gateway = observed_listener
         # The gateway owns this task and cancels it with this listener generation.
         if (listen_socket is not None and str(globals().get("CLIENT_ID", "")).startswith("demo-")
                 and _starter_check_target(manifest, listen, listen_socket)):
@@ -6941,6 +7386,8 @@ def _run_aiohttp_gateway(
         while not _shutdown and generation == _service_generation:
             loop.run_until_complete(asyncio.sleep(0.5))
     finally:
+        if observed_listener is not None and globals().get("_serving_gateway") is observed_listener:
+            _serving_gateway = None
         try:
             loop.run_until_complete(runner.cleanup())
         finally:
