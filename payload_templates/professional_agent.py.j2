@@ -2693,7 +2693,7 @@ class GatewaySuccessCounts:
             if enabled:
                 self.flush_locked()
 
-    def observe(self, method, path, telemetry):
+    def observe(self, method, path, telemetry, *, starter=False):
         if not self.enabled:
             return False
         status = telemetry.get("status")
@@ -2753,7 +2753,17 @@ class GatewaySuccessCounts:
             elif previous is not None:
                 del self.recovery[key]
             sample = (key, tuple(sorted(stacks))) if stacks else key
-            if recovering or (len(self.samples) < 6 and sample not in self.samples):
+            # A starter does several reads on boot. Within the same six
+            # examples, keep room for a later status request. Never make an
+            # exception to sampling based on a client-supplied header.
+            room = 6 - len(self.samples)
+            if starter:
+                status_key = ("GET", "/api/status")
+                if key == status_key:
+                    sample = status_key if status_key not in self.samples else ("follow-up", status_key)
+                elif ("follow-up", status_key) not in self.samples:
+                    room -= 1
+            if recovering or (room > 0 and sample not in self.samples):
                 if len(self.samples) < 6:
                     self.samples.add(sample)
                 return False
@@ -2782,7 +2792,7 @@ def _report_network_event(ip, method, path, environ, body_preview="", telemetry=
                           body_size=None, body_hash="", body_inspection="", content_type=""):
     try:
         _gateway_minutes.observe(ip, telemetry or {})
-        if _gateway_success.observe(method, path, telemetry or {}):
+        if _gateway_success.observe(method, path, telemetry or {}, starter=bool(globals().get("_starter_isolation_required"))):
             return
         headers = {}
         for k, v in environ.items():
@@ -6767,7 +6777,7 @@ async def _requested_starter_reads(request, current, listen):
     issued, generation, proc, offer = request
     checks = []
     async with ClientSession(timeout=ClientTimeout(total=3, connect=1),
-            headers={'User-Agent': 'Infraveil-Starter-Check/1', 'Accept': 'application/json'},
+            headers={'User-Agent': 'Infraveil-Starter-Test/1', 'Accept': 'application/json'},
             trust_env=False, auto_decompress=False, cookie_jar=DummyCookieJar(),
             connector=TCPConnector(limit=1, force_close=True)) as http:
         for path in _STARTER_READS:
@@ -6807,7 +6817,7 @@ async def _check_starter_routes(manifest, listen, listener, generation):
             previous = proc
             checks = []
             async with ClientSession(timeout=ClientTimeout(total=3, connect=1),
-                    headers={'User-Agent': 'Infraveil-Starter-Check/1', 'Accept': 'application/json'},
+                    headers={'User-Agent': 'Infraveil-Starter-Startup/1', 'Accept': 'application/json'},
                     trust_env=False, auto_decompress=False, cookie_jar=DummyCookieJar(),
                     connector=TCPConnector(limit=1, force_close=True)) as http:
                 for path in _STARTER_READS + _STARTER_PREFLIGHTS:

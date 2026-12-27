@@ -1920,7 +1920,7 @@ class _Progress:
         return c("\x1b[92m") + "█" * f + c(ANSI_GREY) + "░" * (width - f) + c(ANSI_RESET)
 
     def _frame(self):
-        lines = ["", "  " + c(ANSI_WHITE) + "INFRAVEIL" + c(ANSI_RESET) + c(ANSI_GREY) + f"   {self.total + self.deferred} workloads" + c(ANSI_RESET), ""]
+        lines = ["", "  " + c(ANSI_WHITE) + "INFRAVEIL" + c(ANSI_RESET) + c(ANSI_GREY) + (f"   Batch · {self.total} now, {self.deferred} waiting" if self.deferred else f"   {self.total} workloads") + c(ANSI_RESET), ""]
         for k, label in self._PHASES:
             done = self.counts[k]
             lines.append("   " + c(ANSI_GREY) + f"{label:<8}" + c(ANSI_RESET) + " " + self._bar(done) + c(ANSI_GREY) + f"  {done:>4}/{self.total + self.deferred}" + c(ANSI_RESET))
@@ -1975,9 +1975,16 @@ class _Progress:
         if self.tty:
             try:
                 self._draw()
+                # The phase counters belong to this pass only. A subsequent
+                # pass may start fewer apps without drawing another frame.
+                with _print_lock:
+                    if self._height:
+                        sys.stdout.write(f"\033[{self._height}A\033[J")
+                        sys.stdout.flush()
+                        self._height = 0
             except Exception:
                 pass
-        msg = f"{online}/{total + self.deferred} agents started in {elapsed:.0f}s."
+        msg = f"This batch: {online}/{total + self.deferred} agents started in {elapsed:.0f}s."
         if self.deferred:
             msg += f" {self.deferred} waiting for the next sync."
         else:
@@ -4391,11 +4398,13 @@ def sync():
     if _progress.active:
         _persist_runtime_state()
     _progress.end()
-    if _need_fetch and not deferred_starts and len(server_agents) > 12:
+    if _need_fetch and len(server_agents) > 12:
         # A later pass may have a different assignment or revocations. Count only
         # local processes that are still running and still assigned in this pass.
         running = sum(1 for aid in server_agents if aid in agents and agents[aid].poll() is None)
-        log(f"{running}/{len(server_agents)} assigned agents running. Check app health in Workloads.", level="INFO")
+        pending = sum(1 for aid in deferred_starts if aid not in agents or agents[aid].poll() is not None)
+        note = f" {pending} queued to start on a later sync." if pending else ""
+        log(f"Current processes: {running}/{len(server_agents)} assigned agents running. Check app health in Workloads.{note}", level="INFO")
     _emit_node_skip_summary()
     return changed
 
