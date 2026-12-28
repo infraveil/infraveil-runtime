@@ -7011,7 +7011,7 @@ def _run_aiohttp_gateway(
                        if key.lower().replace("_", "-") not in {
                            "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
                            "x-real-ip", "cf-connecting-ip", "cf-ipcountry", "forwarded",
-                           "true-client-ip", "x-infraveil-edge"}}
+                           "true-client-ip", "x-infraveil-edge", "x-infraveil-login-budget"}}
         else:
             ip = _aiohttp_request_ip(request)
             country = _aiohttp_request_country(request)
@@ -7258,12 +7258,23 @@ def _run_aiohttp_gateway(
             # Only the authenticated portal edge may select this fixed HTTP Host.
             # Keep the verified loopback destination and the browser's Origin.
             if (nginx_identity and trusted_edge and not is_websocket
-                    and (path == "/admin" or path.startswith("/admin/"))
                     and selected.get("name") == "infraveil-control-plane"
                     and selected.get("unit") == "infraveil-api.service" and port == 5000
                     and request.headers.getall("Host", []) == ["portal.infraveil.com"]
                     and request.headers.getall("X-Forwarded-Proto", []) == ["https"]):
-                headers["Host"] = "portal.infraveil.com"
+                if path == "/admin" or path.startswith("/admin/"):
+                    headers["Host"] = "portal.infraveil.com"
+                # Waitress clears forwarded addresses. Carry a rate-only tag
+                # over this authenticated internal hop, never a user assertion.
+                if (path in ("/client/login", "/client/signup", "/client/demo-login",
+                             "/client/invitation", "/client/recovery", "/admin/login")
+                        or path.startswith(("/client/auth/", "/admin/security-key/"))):
+                    key = hmac.digest(TOKEN.encode(), b"infraveil/portal-budget/v1", "sha256")
+                    source = hmac.digest(key, b"source\0" + ip.encode("ascii"), "sha256").hex()
+                    stamp = str(int(time.time()))
+                    proof = "\n".join(("proof", stamp, request.method, path, source))
+                    mac = hmac.digest(key, proof.encode(), "sha256").hex()
+                    headers["X-Infraveil-Login-Budget"] = ".".join((stamp, source, mac))
         if not svc or not port:
             ctx["decision_reason"] = "route_target_missing"
             report(502)
